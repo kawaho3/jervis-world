@@ -1,0 +1,31 @@
+name: jervis-world
+
+services:
+  jervis-world:
+    image: jervis-world:local
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile
+      args:
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:-}
+        VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY:-}
+        JERVIS_WORLD_SPEECH: ${JERVIS_WORLD_SPEECH:-0}
+    ports:
+      - "127.0.0.1:${JERVIS_WORLD_PORT:-8080}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      OPENJARVIS_API_KEY: ${OPENJARVIS_API_KEY:-}
+      NO_PROXY: ${JERVIS_WORLD_NO_PROXY:-localhost,127.0.0.1,host.docker.internal}
+      no_proxy: ${JERVIS_WORLD_NO_PROXY:-localhost,127.0.0.1,host.docker.internal}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      POSTHOG_DISABLED: ${POSTHOG_DISABLED:-true}
+      OPENJARVIS_ANALYTICS_HOST: ${OPENJARVIS_ANALYTICS_HOST:-}
+      OPENJARVIS_ANALYTICS_KEY: ${OPENJARVIS_ANALYTICS_KEY:-}
+    command: ["serve", "--host", "0.0.0.0", "--port", "8000", "--engine", "ollama"]
+    volumes:
+      - jervis-world-data:/home/openjarvis
+
+volumes:
+  jervis-world-data:
