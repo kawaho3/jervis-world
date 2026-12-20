@@ -1,0 +1,249 @@
+"""Tests for R38-F19: Zero-Friction Importer & Interactive Templates."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from openjarvis.core.batch4.f19_onboarding_importer import (
+    EVENT_TYPE_F19,
+    OnboardingImporterRepository,
+)
+from openjarvis.core.platform_auth import PlatformAuthGuard, SQLiteAuthRepository
+from openjarvis.server.batch4_f19_routes import ALIAS_PREFIX, ROUTE_PREFIX, router
+
+
+def _build_client(tmp_path: Path) -> tuple[TestClient, dict[str, str], dict[str, str]]:
+    db_path = tmp_path / "f19_test.sqlite3"
+    auth_repo = SQLiteAuthRepository(db_path)
+    guard = PlatformAuthGuard(
+        auth_repo,
+        signing_secret="test-signing-secret-must-be-32-chars-minimum",
+    )
+    key_a = auth_repo.create_api_key(
+        tenant_id="tenant-a",
+        actor_id="alice",
+        roles=("writer",),
+    )
+    key_b = auth_repo.create_api_key(
+        tenant_id="tenant-b",
+        actor_id="bob",
+        roles=("writer",),
+    )
+
+    app = FastAPI()
+    app.state.platform_db_path = db_path
+    app.state.platform_auth_guard = guard
+    app.state.batch4_f19_repo = OnboardingImporterRepository(db_path)
+    app.include_router(router)
+
+    client = TestClient(app)
+    headers_a = {"Authorization": f"Bearer {key_a}"}
+    headers_b = {"Authorization": f"Bearer {key_b}"}
+    return client, headers_a, headers_b
+
+
+def _sample_payload() -> dict[str, Any]:
+    return {
+        "template_id": "starter-agents",
+        "source_format": "json",
+        "onboarding_step": "INIT",
+        "records": [
+            {"name": "planner", "role": "coordinator", "model": "gpt-4.1"},
+            {"name": "coder", "role": "engineer", "model": "claude-sonnet-4"},
+        ],
+        "metadata": {"workspace": "demo"},
+    }
+
+
+def test_f19_unauthenticated_401_no_store(tmp_path: Path) -> None:
+    client, _, _ = _build_client(tmp_path)
+    resp = client.get(ROUTE_PREFIX)
+    assert resp.status_code == 401
+    assert resp.headers.get("cache-control") == "no-store"
+
+    spoof = client.get(
+        f"{ALIAS_PREFIX}/items",
+        headers={
+            "x-tenant-id": "tenant-a",
+            "x-actor-id": "admin",
+            "x-actor-roles": "admin",
+        },
+    )
+    assert spoof.status_code == 401
+    assert spoof.headers.get("cache-control") == "no-store"
+
+
+def test_f19_progressive_transitions_and_invalid_400(tmp_path: Path) -> None:
+    client, headers_a, _ = _build_client(tmp_path)
+    health = client.get(f"{ALIAS_PREFIX}/health")
+    assert health.status_code == 200
+    assert health.json()["feature"] == "R38-F19"
+
+    create = client.post(
+        f"{ROUTE_PREFIX}/execute",
+        headers={**headers_a, "Idempotency-Key": "idem-progress-1"},
+        json=_sample_payload(),
+    )
+    assert create.status_code == 201
+    body = create.json()
+    assert body["created"] is True
+    assert body["event"]["type"] == EVENT_TYPE_F19
+    item = body["item"]
+    item_id = item["id"]
+    assert item["onboarding_step"] == "INIT"
+    assert item["progress_pct"] == 20
+    assert item["imported_count"] == 0
+    assert item["validation_errors"] == []
+
+    # Invalid skip transition INIT -> IMPORTED must return 400.
+    bad_skip = client.put(
+        f"{ROUTE_PREFIX}/{item_id}",
+        headers=headers_a,
+        json={"expected_version": 1, "onboarding_step": "IMPORTED"},
+    )
+    assert bad_skip.status_code == 400
+    assert bad_skip.headers.get("cache-control") == "no-store"
+    assert bad_skip.json()["detail"]["code"] == "VALIDATION_ERROR"
+
+    # INIT -> VALIDATED (50%)
+    validated = client.put(
+        f"{ROUTE_PREFIX}/{item_id}",
+        headers=headers_a,
+        json={"expected_version": 1, "onboarding_step": "VALIDATED"},
+    )
+    assert validated.status_code == 200
+    assert validated.json()["item"]["onboarding_step"] == "VALIDATED"
+    assert validated.json()["item"]["progress_pct"] == 50
+    assert validated.json()["item"]["version"] == 2
+
+    # Invalid backward transition VALIDATED -> INIT must return 400.
+    backward = client.put(
+        f"{ROUTE_PREFIX}/{item_id}",
+        headers=headers_a,
+        json={"expected_version": 2, "onboarding_step": "INIT"},
+    )
+    assert backward.status_code == 400
+    assert backward.headers.get("cache-control") == "no-store"
+
+    # VALIDATED -> PREVIEWED (75%)
+    previewed = client.put(
+        f"{ALIAS_PREFIX}/items/{item_id}",
+        headers=headers_a,
+        json={"expected_version": 2, "onboarding_step": "PREVIEWED"},
+    )
+    assert previewed.status_code == 200
+    assert previewed.json()["item"]["onboarding_step"] == "PREVIEWED"
+    assert previewed.json()["item"]["progress_pct"] == 75
+    assert previewed.json()["item"]["version"] == 3
+
+    # PREVIEWED -> IMPORTED (100%)
+    imported = client.put(
+        f"{ALIAS_PREFIX}/items/{item_id}",
+        headers=headers_a,
+        json={"expected_version": 3, "onboarding_step": "IMPORTED"},
+    )
+    assert imported.status_code == 200
+    imp_item = imported.json()["item"]
+    assert imp_item["onboarding_step"] == "IMPORTED"
+    assert imp_item["progress_pct"] == 100
+    assert imp_item["imported_count"] == 2
+    assert imp_item["status"] == "completed"
+    assert imp_item["version"] == 4
+
+
+def test_f19_idempotency_replay_and_conflict(tmp_path: Path) -> None:
+    client, headers_a, _ = _build_client(tmp_path)
+    payload = _sample_payload()
+
+    first = client.post(
+        ROUTE_PREFIX,
+        headers={**headers_a, "Idempotency-Key": "idem-same"},
+        json=payload,
+    )
+    assert first.status_code == 201
+    assert first.json()["created"] is True
+
+    replay = client.post(
+        f"{ALIAS_PREFIX}/execute",
+        headers={**headers_a, "Idempotency-Key": "idem-same"},
+        json=payload,
+    )
+    assert replay.status_code == 200
+    assert replay.json()["created"] is False
+    assert replay.json()["item"]["id"] == first.json()["item"]["id"]
+
+    mutated = _sample_payload()
+    mutated["source_format"] = "yaml"
+    conflict = client.post(
+        ROUTE_PREFIX,
+        headers={**headers_a, "Idempotency-Key": "idem-same"},
+        json=mutated,
+    )
+    assert conflict.status_code == 409
+    assert conflict.headers.get("cache-control") == "no-store"
+    assert conflict.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_f19_optimistic_lock_cross_tenant_stream_and_delete(tmp_path: Path) -> None:
+    client, headers_a, headers_b = _build_client(tmp_path)
+
+    create = client.post(
+        ROUTE_PREFIX,
+        headers={**headers_a, "Idempotency-Key": "idem-lifecycle"},
+        json=_sample_payload(),
+    )
+    assert create.status_code == 201
+    item_id = create.json()["item"]["id"]
+
+    # Cross-tenant isolation: read, update, delete all 403.
+    assert client.get(f"{ROUTE_PREFIX}/{item_id}", headers=headers_b).status_code == 403
+    assert (
+        client.put(
+            f"{ROUTE_PREFIX}/{item_id}",
+            headers=headers_b,
+            json={"expected_version": 1, "onboarding_step": "VALIDATED"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.delete(f"{ROUTE_PREFIX}/{item_id}", headers=headers_b).status_code == 403
+    )
+
+    # Optimistic lock update: v1 -> v2 succeeds, stale v1 -> 409.
+    upd = client.put(
+        f"{ALIAS_PREFIX}/items/{item_id}",
+        headers=headers_a,
+        json={"expected_version": 1, "onboarding_step": "VALIDATED"},
+    )
+    assert upd.status_code == 200
+    assert upd.json()["item"]["version"] == 2
+
+    stale = client.put(
+        f"{ALIAS_PREFIX}/items/{item_id}",
+        headers=headers_a,
+        json={"expected_version": 1, "onboarding_step": "PREVIEWED"},
+    )
+    assert stale.status_code == 409
+    assert stale.headers.get("cache-control") == "no-store"
+    assert stale.json()["detail"]["code"] == "VERSION_CONFLICT"
+
+    # SSE stream endpoint.
+    stream = client.post(
+        f"{ROUTE_PREFIX}/stream",
+        headers={**headers_a, "Idempotency-Key": "idem-stream-1"},
+        json=_sample_payload(),
+    )
+    assert stream.status_code == 200
+    assert "text/event-stream" in stream.headers.get("content-type", "")
+    assert "event: started" in stream.text
+    assert "event: completed" in stream.text
+
+    # Delete and verify 404.
+    deleted = client.delete(f"{ROUTE_PREFIX}/{item_id}", headers=headers_a)
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted": True, "id": item_id}
+    assert client.get(f"{ROUTE_PREFIX}/{item_id}", headers=headers_a).status_code == 404
