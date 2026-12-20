@@ -1,0 +1,144 @@
+"""Isolated regression tests for R38-F01 (Batch 01)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from openjarvis.core.platform_auth import PlatformAuthGuard, SQLiteAuthRepository
+from openjarvis.server.batch1_f01_routes import (
+    ROUTE_PREFIX as F01_PREFIX,
+)
+from openjarvis.server.batch1_f01_routes import (
+    router as f01_router,
+)
+
+
+def _hdr(api_key: str, idem: str | None = None) -> dict[str, str]:
+    h = {"Authorization": f"Bearer {api_key}"}
+    if idem is not None:
+        h["Idempotency-Key"] = idem
+    return h
+
+
+@pytest.fixture()
+def env(tmp_path: Path) -> dict[str, Any]:
+    db_path = tmp_path / "batch1.sqlite3"
+    auth_repo = SQLiteAuthRepository(db_path)
+    secret = "test-signing-secret-0123456789abcdef0123456789abcdef"
+    guard = PlatformAuthGuard(auth_repo, signing_secret=secret)
+
+    alpha_admin = auth_repo.create_api_key(
+        tenant_id="tenant-alpha",
+        actor_id="alice-admin",
+        roles=["admin"],
+    )
+    alpha_reader = auth_repo.create_api_key(
+        tenant_id="tenant-alpha",
+        actor_id="alice-reader",
+        roles=["reader"],
+    )
+    beta_admin = auth_repo.create_api_key(
+        tenant_id="tenant-beta",
+        actor_id="bob-admin",
+        roles=["admin"],
+    )
+
+    app = FastAPI()
+    app.state.platform_db_path = db_path
+    app.state.platform_auth_guard = guard
+    app.include_router(f01_router)
+
+    client = TestClient(app)
+    return {
+        "client": client,
+        "alpha_admin": alpha_admin,
+        "alpha_reader": alpha_reader,
+        "beta_admin": beta_admin,
+    }
+
+
+def test_f01_crud_idempotency_optimistic_lock_and_tenant_isolation(
+    env: dict[str, Any],
+) -> None:
+    client: TestClient = env["client"]
+    alpha_admin: str = env["alpha_admin"]
+    alpha_reader: str = env["alpha_reader"]
+    beta_admin: str = env["beta_admin"]
+
+    # Reader blocked on write
+    r_denied = client.post(
+        F01_PREFIX,
+        headers=_hdr(alpha_reader, "k-denied"),
+        json={"query": "hello", "priority": "cost"},
+    )
+    assert r_denied.status_code == 403
+
+    # Create (201)
+    r1 = client.post(
+        F01_PREFIX,
+        headers=_hdr(alpha_admin, "k-f01-1"),
+        json={"query": "def fib(n): return n", "priority": "quality"},
+    )
+    assert r1.status_code == 201
+    item = r1.json()["item"]
+    item_id = item["id"]
+    assert item["selected_provider"] == "anthropic"
+    assert r1.json()["event"]["specversion"] == "1.0"
+
+    # Idempotent replay (200)
+    r2 = client.post(
+        F01_PREFIX,
+        headers=_hdr(alpha_admin, "k-f01-1"),
+        json={"query": "def fib(n): return n", "priority": "quality"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["item"]["id"] == item_id
+
+    # Idempotency conflict (409)
+    r_conf = client.post(
+        F01_PREFIX,
+        headers=_hdr(alpha_admin, "k-f01-1"),
+        json={"query": "different payload", "priority": "cost"},
+    )
+    assert r_conf.status_code == 409
+
+    # Optimistic lock conflict (409) and valid update (200)
+    r_bad_ver = client.put(
+        f"{F01_PREFIX}/{item_id}",
+        headers=_hdr(alpha_admin),
+        json={"expected_version": 99, "status": "COMPLETED"},
+    )
+    assert r_bad_ver.status_code == 409
+
+    r_upd = client.put(
+        f"{F01_PREFIX}/{item_id}",
+        headers=_hdr(alpha_admin),
+        json={"expected_version": 1, "status": "COMPLETED"},
+    )
+    assert r_upd.status_code == 200
+    assert r_upd.json()["item"]["version"] == 2
+
+    # Cross-tenant read & delete denied (403)
+    assert (
+        client.get(f"{F01_PREFIX}/{item_id}", headers=_hdr(beta_admin)).status_code
+        == 403
+    )
+    assert (
+        client.delete(f"{F01_PREFIX}/{item_id}", headers=_hdr(beta_admin)).status_code
+        == 403
+    )
+
+    # Delete & non-resurrection (404)
+    assert (
+        client.delete(f"{F01_PREFIX}/{item_id}", headers=_hdr(alpha_admin)).status_code
+        == 200
+    )
+    assert (
+        client.get(f"{F01_PREFIX}/{item_id}", headers=_hdr(alpha_admin)).status_code
+        == 404
+    )
