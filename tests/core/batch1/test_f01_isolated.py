@@ -238,3 +238,35 @@ def test_f01_balanced_routing_learns_only_from_own_tenant(env) -> None:
 
     env["client"].app.state.batch1_f01_repo.set_tenant_degraded("tenant-alpha", True)
     assert select(alpha, "balanced", "degraded") == "local-ollama"
+
+
+def test_f01_control_console_payload_matches_route_schema(env) -> None:
+    client = env["client"]
+    actor = env["alpha_admin"]
+    legacy = client.post(
+        F01_PREFIX,
+        headers=_hdr(actor, "legacy-form"),
+        json={"name": "Review notes", "status": "active", "config": {}},
+    )
+    assert legacy.status_code == 422
+
+    created = client.post(
+        F01_PREFIX,
+        headers=_hdr(actor, "model-router-form"),
+        json={
+            "query": "Review notes",
+            "priority": "balanced",
+            "max_latency_ms": 2500,
+            "allow_offline_fallback": False,
+        },
+    )
+    assert created.status_code == 201
+    item = created.json()["item"]
+    updated = client.put(
+        f"{F01_PREFIX}/{item['id']}",
+        headers=_hdr(actor),
+        json={"status": "COMPLETED", "expected_version": item["version"]},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["item"]["status"] == "COMPLETED"
+    assert updated.json()["item"]["version"] == item["version"] + 1
