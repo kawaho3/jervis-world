@@ -1,0 +1,61 @@
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_ROUTER_DRAFT,
+  routeCreatePayload,
+  routeRecordPresentation,
+  routeStatus,
+  routeUpdatePayload,
+} from './model-router-contract';
+
+describe('production model-router contract', () => {
+  it('sends a versioned router query instead of a generic feature record', () => {
+    const payload = routeCreatePayload({
+      ...DEFAULT_ROUTER_DRAFT,
+      query: '  Review this outline.  ',
+      priority: 'quality',
+      maxLatency: '2500',
+      allowOfflineFallback: false,
+    });
+    expect(payload).toEqual({
+      query: 'Review this outline.',
+      priority: 'quality',
+      max_latency_ms: 2500,
+      allow_offline_fallback: false,
+    });
+  });
+
+  it('rejects input outside the API bounds', () => {
+    expect(() => routeCreatePayload(DEFAULT_ROUTER_DRAFT)).toThrow(/Enter a query/);
+    for (const maxLatency of ['49', '50.5', '120001', '']) {
+      expect(() => routeCreatePayload({
+        ...DEFAULT_ROUTER_DRAFT, query: 'Review notes', maxLatency,
+      })).toThrow(/Maximum latency/);
+    }
+  });
+
+  it('uses the real optimistic version and uppercase outcome for updates', () => {
+    expect(routeUpdatePayload({
+      ...DEFAULT_ROUTER_DRAFT, status: routeStatus('COMPLETED'),
+    }, 4)).toEqual({ status: 'COMPLETED', expected_version: 4 });
+  });
+
+  it('shows the query and actual selected provider/model without exposing internal metadata', () => {
+    const view = routeRecordPresentation({
+      query: 'Summarize my notes',
+      selected_provider: 'local-vllm',
+      selected_model: 'test-model',
+      complexity_score: 0.5,
+      tenant_id: 'tenant-a',
+      idempotency_key: 'opaque-key',
+    });
+    expect(view).toEqual({
+      query: 'Summarize my notes',
+      description: 'local-vllm / test-model',
+      config: {
+        selected_provider: 'local-vllm',
+        selected_model: 'test-model',
+        complexity_score: 0.5,
+      },
+    });
+  });
+});
