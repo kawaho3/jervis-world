@@ -86,7 +86,7 @@ impl MemoryBackend for BM25Memory {
         source: &str,
         metadata: Option<&Value>,
     ) -> Result<String, OpenJarvisError> {
-        let doc_id = Uuid::new_v4().to_string();
+        let doc_id = Uuid::new_v4().simple().to_string();
         let terms = Self::tokenize(content);
         let term_count = terms.values().sum();
         let meta: HashMap<String, Value> = metadata
@@ -185,6 +185,23 @@ mod tests {
         let results = mem.retrieve("Rust programming", 2).unwrap();
         assert!(!results.is_empty());
         assert!(results[0].content.contains("Rust"));
+    }
+
+    #[test]
+    fn test_bm25_document_id_delete_and_clear() {
+        let mem = BM25Memory::default();
+        let first = mem.store("unique red", "red", None).unwrap();
+        let second = mem.store("unique blue", "blue", None).unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(Uuid::parse_str(&first).is_ok());
+        assert_ne!(first, second);
+        assert!(mem.delete(&first).unwrap());
+        assert!(!mem.delete(&first).unwrap());
+        assert!(mem.retrieve("red", 5).unwrap().is_empty());
+        assert_eq!(mem.retrieve("blue", 5).unwrap().len(), 1);
+        mem.clear().unwrap();
+        assert_eq!(mem.count().unwrap(), 0);
+        assert!(mem.retrieve("blue", 5).unwrap().is_empty());
     }
 
     #[test]
