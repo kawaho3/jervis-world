@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from time import sleep
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from openjarvis.core.batch1 import f01_learned_router as router_core
 from openjarvis.core.platform_auth import PlatformAuthGuard, SQLiteAuthRepository
 from openjarvis.server.batch1_f01_routes import (
     ROUTE_PREFIX as F01_PREFIX,
@@ -270,3 +274,92 @@ def test_f01_control_console_payload_matches_route_schema(env) -> None:
     assert updated.status_code == 200
     assert updated.json()["item"]["status"] == "COMPLETED"
     assert updated.json()["item"]["version"] == item["version"] + 1
+
+
+@pytest.mark.parametrize("different_payloads", [False, True])
+def test_f01_concurrent_create_across_workers(env, monkeypatch, different_payloads):
+    first, second = _independent_clients(env)
+    start = Barrier(2)
+    score = router_core.score_and_select_model
+
+    def slow_score(*args, **kwargs):
+        # Widen the interval after the idempotency lookup and before INSERT.
+        sleep(0.2)
+        return score(*args, **kwargs)
+
+    monkeypatch.setattr(router_core, "score_and_select_model", slow_score)
+    headers = _hdr(env["alpha_admin"], "concurrent-create")
+
+    def create(client, query):
+        start.wait(timeout=5)
+        return client.post(
+            F01_PREFIX, headers=headers, json={"query": query, "priority": "cost"}
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        a = workers.submit(create, first, "Review notes")
+        b = workers.submit(
+            create, second, "Extract actions" if different_payloads else "Review notes"
+        )
+        replies = sorted([a.result(), b.result()], key=lambda r: r.status_code)
+    assert {reply.status_code for reply in replies} == (
+        {201, 409} if different_payloads else {200, 201}
+    )
+    body = replies[0].json()
+    if different_payloads:
+        assert replies[1].json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
+    else:
+        assert body["created"] is False
+        assert body["item"] == replies[1].json()["item"]
+    items = first.get(F01_PREFIX, headers=headers).json()["items"]
+    assert len(items) == 1
+
+
+def test_f01_concurrent_updates_cannot_both_claim_the_same_version(env, monkeypatch):
+    first, second = _independent_clients(env)
+    headers = _hdr(env["alpha_admin"], "version-race")
+    created = first.post(F01_PREFIX, headers=headers, json={"query": "Review notes"})
+    assert created.status_code == 201
+    item = created.json()["item"]
+    url = f"{F01_PREFIX}/{item['id']}"
+    start = Barrier(2)
+    checksum = router_core.sha256_hex
+
+    def slow_checksum(value):
+        # Widen the interval after the version read and before UPDATE.
+        sleep(0.2)
+        return checksum(value)
+
+    monkeypatch.setattr(router_core, "sha256_hex", slow_checksum)
+
+    def update(client, status):
+        start.wait(timeout=5)
+        return client.put(
+            url, headers=headers, json={"expected_version": 1, "status": status}
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        a = workers.submit(update, first, "COMPLETED")
+        b = workers.submit(update, second, "ARCHIVED")
+        winner, loser = sorted([a.result(), b.result()], key=lambda r: r.status_code)
+    assert winner.status_code == 200
+    assert loser.status_code == 409
+    assert loser.json()["detail"]["code"] == "VERSION_CONFLICT"
+    result = first.get(url, headers=headers).json()["item"]
+    assert result == winner.json()["item"]
+    assert result["version"] == 2
+    assert result["audit_checksum"] == checksum(
+        f"{item['audit_checksum']}:{result['status']}:{result['selected_model']}:2"
+    )
+
+
+def _independent_clients(env):
+    app = env["client"].app
+    second = FastAPI()
+    second.state.platform_auth_guard = app.state.platform_auth_guard
+    for worker in (app, second):
+        worker.state.batch1_f01_repo = router_core.LearnedRouterRepository(
+            app.state.platform_db_path
+        )
+    second.include_router(f01_router)
+    return env["client"], TestClient(second)

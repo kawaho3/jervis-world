@@ -154,7 +154,7 @@ def _build_subrouter(prefix: str) -> APIRouter:
         return {"created": created, "item": record, "event": envelope}
 
     @sub.post("/stream")
-    async def stream_route(
+    def stream_route(
         payload: RouteCreateRequest,
         request: Request,
     ) -> StreamingResponse:

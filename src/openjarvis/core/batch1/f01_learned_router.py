@@ -7,6 +7,8 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -139,6 +141,14 @@ class LearnedRouterRepository:
             self._conn.executescript(_SCHEMA_SQL)
             self._conn.commit()
 
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        # The Python lock protects this connection; SQLite serializes the
+        # read/modify/write sequence across independent workers.
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
+
     def set_tenant_degraded(self, tenant_id: str, degraded: bool) -> None:
         with self._lock:
             if degraded:
@@ -210,7 +220,7 @@ class LearnedRouterRepository:
         payload_json = canonical_json(payload_dict)
         payload_hash = sha256_hex(payload_json)
 
-        with self._lock:
+        with self._write_transaction():
             existing = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F01} "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
@@ -270,7 +280,6 @@ class LearnedRouterRepository:
                     now,
                 ),
             )
-            self._conn.commit()
             row = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F01} WHERE id = ?",
                 (rec_id,),
@@ -301,7 +310,7 @@ class LearnedRouterRepository:
         tenant_id: str,
         payload: RouteUpdateRequest,
     ) -> Optional[dict[str, Any]]:
-        with self._lock:
+        with self._write_transaction():
             existing = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F01} WHERE id = ?",
                 (item_id,),
@@ -340,7 +349,6 @@ class LearnedRouterRepository:
                     current_ver,
                 ),
             )
-            self._conn.commit()
             row = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F01} WHERE id = ?",
                 (item_id,),
@@ -348,7 +356,7 @@ class LearnedRouterRepository:
             return dict(row) if row is not None else None
 
     def delete(self, *, item_id: str, tenant_id: str) -> Optional[bool]:
-        with self._lock:
+        with self._write_transaction():
             existing = self._conn.execute(
                 f"SELECT tenant_id FROM {ENTITY_F01} WHERE id = ?",
                 (item_id,),
@@ -361,5 +369,4 @@ class LearnedRouterRepository:
                 f"DELETE FROM {ENTITY_F01} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             )
-            self._conn.commit()
             return True
