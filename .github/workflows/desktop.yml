@@ -169,7 +169,7 @@ jobs:
       # helpers. Static command, no untrusted input — no injection surface.
       - name: Cargo test
         working-directory: frontend/src-tauri
-        run: cargo test
+        run: cargo test --locked
 
   # Remove stale artifacts from the desktop-edge rolling pre-release so that
   # only the current build's files are available for download. (The stable
