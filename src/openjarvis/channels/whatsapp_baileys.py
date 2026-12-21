@@ -125,12 +125,19 @@ class WhatsAppBaileysChannel(BaseChannel):
         node_modules = runtime / "node_modules"
         if not node_modules.exists():
             logger.info("Running npm install in %s", runtime)
-            subprocess.run(
-                ["npm", "install", "--production"],
-                cwd=str(runtime),
-                check=True,
-                capture_output=True,
-            )
+            try:
+                subprocess.run(
+                    ["npm", "install", "--production"],
+                    cwd=str(runtime),
+                    check=True,
+                    capture_output=True,
+                )
+            except OSError as exc:
+                raise RuntimeError("Could not start npm to install the bridge") from exc
+            except subprocess.CalledProcessError as exc:
+                raise RuntimeError(
+                    f"Bridge npm install failed (exit code {exc.returncode})"
+                ) from exc
 
         bridge_js = runtime / "dist" / "bridge.js"
         if not bridge_js.exists():
