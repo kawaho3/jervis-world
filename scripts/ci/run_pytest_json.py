@@ -17,6 +17,17 @@ class JsonReportPlugin:
     def __init__(self) -> None:
         self._records: dict[str, dict[str, Any]] = {}
 
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        """Do not silently lose tests skipped or failed during collection."""
+        if report.passed:
+            return
+        nodeid = f"collection::{report.nodeid}"
+        self._records[nodeid] = {
+            "nodeid": nodeid,
+            "outcome": "skipped" if report.skipped else "failed",
+            "duration": 0.0,
+        }
+
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         """Record setup, call, and teardown outcomes without double-counting."""
         nodeid = report.nodeid
