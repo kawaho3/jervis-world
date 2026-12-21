@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -241,3 +242,70 @@ def test_f14_optimistic_lock_cross_tenant_stream_and_delete(tmp_path: Path) -> N
     assert deleted.status_code == 200
     assert deleted.json() == {"deleted": True, "id": item_id}
     assert client.get(f"{ROUTE_PREFIX}/{item_id}", headers=headers_a).status_code == 404
+
+
+def test_lexical_fallback_does_not_return_documents_with_no_match(tmp_path):
+    client, headers, _ = _build_client(tmp_path)
+    repo = client.app.state.batch3_f14_repo
+    repo.set_tenant_degraded("tenant-a", True)
+    payload = _sample_payload()
+    payload["top_k"] = 4
+    response = client.post(
+        f"{ROUTE_PREFIX}/execute",
+        headers={**headers, "Idempotency-Key": "fallback-only"},
+        json=payload,
+    )
+    assert response.status_code == 201
+    item = response.json()["item"]
+    assert item["status"] == "DEGRADED"
+    assert [row["doc_id"] for row in item["results"]] == ["doc-hybrid", "doc-lexical"]
+    assert all(row["vector_rank"] is None for row in item["results"])
+
+    empty = client.post(
+        f"{ROUTE_PREFIX}/execute",
+        headers={**headers, "Idempotency-Key": "no-matches"},
+        json={**payload, "query_text": "unfindable"},
+    )
+    assert empty.status_code == 201
+    assert empty.json()["item"]["results"] == []
+
+
+def test_no_query_embedding_does_not_produce_vector_ranks(tmp_path):
+    client, headers, _ = _build_client(tmp_path)
+    payload = _sample_payload()
+    payload.pop("query_embedding")
+    response = client.post(
+        f"{ROUTE_PREFIX}/execute",
+        headers={**headers, "Idempotency-Key": "no-vectors"},
+        json=payload,
+    )
+    assert response.status_code == 201
+    rows = response.json()["item"]["results"]
+    assert [row["doc_id"] for row in rows] == ["doc-hybrid", "doc-lexical"]
+    assert all(row["vector_rank"] is None for row in rows)
+    assert rows[0]["rrf_score"] == pytest.approx(1 / 61)
+
+
+@pytest.mark.parametrize("scale", [1e308, 1e-308])
+def test_cosine_extreme_finite_vectors_have_stable_http_results(tmp_path, scale):
+    client, headers, _ = _build_client(tmp_path)
+    payload = {
+        "query_text": "unfindable",
+        "query_embedding": [scale, scale],
+        "documents": [
+            {"doc_id": "match", "text": "one", "embedding": [scale, scale]},
+            {"doc_id": "opposite", "text": "two", "embedding": [-scale, -scale]},
+            {"doc_id": "zero", "text": "three", "embedding": [0, 0]},
+            {"doc_id": "missing", "text": "four"},
+        ],
+    }
+    response = client.post(
+        f"{ROUTE_PREFIX}/execute",
+        headers={**headers, "Idempotency-Key": "extreme-vector"},
+        json=payload,
+    )
+    assert response.status_code == 201
+    rows = response.json()["item"]["results"]
+    assert [row["doc_id"] for row in rows] == ["match"]
+    assert rows[0]["cosine_score"] == pytest.approx(1.0)
+    assert rows[0]["lexical_rank"] is None

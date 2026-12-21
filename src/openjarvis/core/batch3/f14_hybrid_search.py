@@ -140,20 +140,30 @@ def compute_bm25_scores(
     return scores
 
 
-def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
-    """Compute cosine similarity between two equal-dimension non-empty vectors."""
-    if not vec_a or not vec_b:
-        raise Batch01ValidationError("Embedding vectors must be non-empty.")
+def _unit_vector(vector: list[float]) -> list[float]:
+    """Scale before squaring so finite inputs cannot overflow or underflow."""
+    if not vector or not all(math.isfinite(value) for value in vector):
+        raise Batch01ValidationError("Embedding vectors must be non-empty and finite.")
+    scale = max(abs(value) for value in vector)
+    if scale == 0.0:
+        return vector
+    scaled = [value / scale for value in vector]
+    norm = math.sqrt(math.fsum(value * value for value in scaled))
+    return [value / norm for value in scaled]
+
+
+def _cosine_of_unit_vectors(vec_a: list[float], vec_b: list[float]) -> float:
     if len(vec_a) != len(vec_b):
         raise Batch01ValidationError(
             f"Embedding dimension mismatch: query={len(vec_a)}, doc={len(vec_b)}."
         )
-    dot = sum(a * b for a, b in zip(vec_a, vec_b))
-    norm_a = math.sqrt(sum(a * a for a in vec_a))
-    norm_b = math.sqrt(sum(b * b for b in vec_b))
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return dot / (norm_a * norm_b)
+    dot = math.fsum(a * b for a, b in zip(vec_a, vec_b))
+    return min(1.0, max(-1.0, dot))
+
+
+def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    """Compute cosine similarity between two equal-dimension non-empty vectors."""
+    return _cosine_of_unit_vectors(_unit_vector(vec_a), _unit_vector(vec_b))
 
 
 def compute_cosine_scores(
@@ -172,13 +182,14 @@ def compute_cosine_scores(
     if len(query_embedding) == 0:
         raise Batch01ValidationError("query_embedding must be non-empty.")
 
+    query_unit = _unit_vector(query_embedding)
     scores: dict[str, float] = {}
     for doc in documents:
         if doc.embedding is None:
             scores[doc.doc_id] = 0.0
             continue
         scores[doc.doc_id] = round(
-            cosine_similarity(query_embedding, doc.embedding),
+            _cosine_of_unit_vectors(query_unit, _unit_vector(doc.embedding)),
             8,
         )
     return scores
@@ -211,13 +222,23 @@ def compute_hybrid_rrf(
         )
         effective_vec_weight = payload.vector_weight
 
-    # Deterministic 1-indexed rankings (score descending, doc_id ascending).
+    # Only positive signals participate in a ranked list. An absent or
+    # disabled signal must not confer a rank via alphabetical ordering.
+    # Ties within each list remain deterministic (doc_id ascending).
     lexical_order = sorted(
-        doc_ids,
+        (
+            doc_id
+            for doc_id in doc_ids
+            if payload.lexical_weight > 0 and bm25_scores[doc_id] > 0
+        ),
         key=lambda doc_id: (-bm25_scores[doc_id], doc_id),
     )
     vector_order = sorted(
-        doc_ids,
+        (
+            doc_id
+            for doc_id in doc_ids
+            if effective_vec_weight > 0 and cosine_scores[doc_id] > 0
+        ),
         key=lambda doc_id: (-cosine_scores[doc_id], doc_id),
     )
     lexical_ranks = {doc_id: idx for idx, doc_id in enumerate(lexical_order, start=1)}
@@ -225,11 +246,15 @@ def compute_hybrid_rrf(
 
     fused: list[dict[str, Any]] = []
     for doc_id in doc_ids:
-        lex_rank = lexical_ranks[doc_id]
-        vec_rank = vector_ranks[doc_id]
-        rrf_score = payload.lexical_weight / (
-            payload.rrf_k + lex_rank
-        ) + effective_vec_weight / (payload.rrf_k + vec_rank)
+        lex_rank = lexical_ranks.get(doc_id)
+        vec_rank = vector_ranks.get(doc_id)
+        if lex_rank is None and vec_rank is None:
+            continue
+        rrf_score = 0.0
+        if lex_rank is not None:
+            rrf_score += payload.lexical_weight / (payload.rrf_k + lex_rank)
+        if vec_rank is not None:
+            rrf_score += effective_vec_weight / (payload.rrf_k + vec_rank)
         fused.append(
             {
                 "doc_id": doc_id,
