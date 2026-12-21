@@ -226,3 +226,27 @@ class TestStartupResilience:
             "importing openjarvis.cli pulled in numpy (a broken numpy would then "
             f"crash `jarvis serve`):\nstdout={result.stdout}\nstderr={result.stderr}"
         )
+
+    def test_storage_discovery_does_not_initialize_colbert_dependencies(
+        self, tmp_path: Path
+    ) -> None:
+        # Both packages are discoverable but must not import until use.
+        for dependency in ("torch", "colbert"):
+            (tmp_path / f"{dependency}.py").write_text(
+                f'raise AssertionError("eager {dependency} import")',
+                encoding="utf-8",
+            )
+        code = (
+            "import openjarvis.tools.storage, sys; "
+            "from openjarvis.core.registry import MemoryRegistry; "
+            "assert MemoryRegistry.contains('colbert'); "
+            "assert 'torch' not in sys.modules and 'colbert' not in sys.modules"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
