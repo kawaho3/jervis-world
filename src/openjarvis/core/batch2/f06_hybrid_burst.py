@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 import sqlite3
 import threading
 import time
@@ -71,44 +72,76 @@ class HybridBurstUpdateRequest(BaseModel):
     target_tier: Optional[Literal["local-vllm", "local-ollama", "cloud-burst"]] = None
 
 
+def _local_tier(payload: HybridBurstCreateRequest) -> str:
+    return "local-ollama" if payload.workload_type == "embedding" else "local-vllm"
+
+
+def _target_details(payload: HybridBurstCreateRequest, tier: str) -> tuple[str, float]:
+    if tier == "cloud-burst":
+        return (
+            "https://gateway.openjarvis.internal/v1/cloud-burst",
+            round((payload.estimated_tokens / 1000.0) * 0.003, 6),
+        )
+    if tier == "local-ollama":
+        model = (
+            "nomic-embed-text"
+            if payload.workload_type == "embedding"
+            else "qwen2.5:7b-instruct"
+        )
+        return f"ollama://localhost:11434/{model}", 0.0
+    return "vllm://localhost:8000/llama-3.1-8b-instruct", 0.0
+
+
 def select_burst_tier(
     payload: HybridBurstCreateRequest,
     *,
     degraded: bool,
 ) -> tuple[str, str, float, str]:
     """Select local vLLM/Ollama or cloud burst tier deterministically."""
-    if degraded:
-        return (
-            "local-ollama",
-            "ollama://localhost:11434/qwen2.5:7b-instruct",
-            0.0,
-            "DEGRADED",
-        )
     needs_burst = (
         payload.queue_depth > payload.max_queue_threshold
         or payload.workload_type == "reasoning"
     )
-    if needs_burst and payload.allow_cloud_burst:
-        cost = round((payload.estimated_tokens / 1000.0) * 0.003, 6)
-        return (
-            "cloud-burst",
-            "https://gateway.openjarvis.internal/v1/cloud-burst",
-            cost,
-            "CLOUD_BURST",
+    if degraded:
+        tier, status = "local-ollama", "DEGRADED"
+    elif needs_burst and payload.allow_cloud_burst:
+        tier, status = "cloud-burst", "CLOUD_BURST"
+    else:
+        tier, status = _local_tier(payload), "LOCAL_DISPATCHED"
+    endpoint, cost = _target_details(payload, tier)
+    return tier, endpoint, cost, status
+
+
+def _updated_tier(
+    original: HybridBurstCreateRequest,
+    update: HybridBurstUpdateRequest,
+    current: str,
+) -> str:
+    if update.status == "DEGRADED":
+        if not original.allow_offline_fallback:
+            raise Batch01ValidationError(
+                "Offline fallback is disabled for this dispatch."
+            )
+        if update.target_tier not in (None, "local-ollama"):
+            raise Batch01ValidationError(
+                "Degraded dispatches require the local fallback."
+            )
+        tier = "local-ollama"
+    elif update.status == "CLOUD_BURST":
+        if update.target_tier not in (None, "cloud-burst"):
+            raise Batch01ValidationError("Cloud burst status requires the cloud tier.")
+        tier = "cloud-burst"
+    elif update.status == "LOCAL_DISPATCHED":
+        if update.target_tier == "cloud-burst":
+            raise Batch01ValidationError("Local dispatch status requires a local tier.")
+        tier = update.target_tier or (
+            _local_tier(original) if current == "cloud-burst" else current
         )
-    if payload.workload_type == "embedding":
-        return (
-            "local-ollama",
-            "ollama://localhost:11434/nomic-embed-text",
-            0.0,
-            "LOCAL_DISPATCHED",
-        )
-    return (
-        "local-vllm",
-        "vllm://localhost:8000/llama-3.1-8b-instruct",
-        0.0,
-        "LOCAL_DISPATCHED",
-    )
+    else:
+        tier = update.target_tier or current
+    if tier == "cloud-burst" and not original.allow_cloud_burst:
+        raise Batch01ValidationError("Cloud burst is disabled for this dispatch.")
+    return tier
 
 
 class HybridBurstRepository:
@@ -259,21 +292,32 @@ class HybridBurstRepository:
                     f"actual {current_ver}."
                 )
             next_ver = current_ver + 1
-            tier = payload.target_tier or str(existing["target_tier"])
+            original = HybridBurstCreateRequest.model_validate(
+                json.loads(existing["payload_json"])
+            )
+            tier = _updated_tier(original, payload, str(existing["target_tier"]))
+            endpoint, cost = _target_details(original, tier)
+            used_fallback = int(
+                bool(existing["degraded_fallback_used"]) or payload.status == "DEGRADED"
+            )
             now = time.time()
             checksum = sha256_hex(
-                f"{existing['audit_checksum']}:{payload.status}:{tier}:{next_ver}"
+                f"{existing['audit_checksum']}:{payload.status}:{tier}:{endpoint}:{cost}:{next_ver}"
             )
-            self._conn.execute(
+            cursor = self._conn.execute(
                 f"""
                 UPDATE {ENTITY_F06}
-                SET status = ?, target_tier = ?, version = ?,
+                SET status = ?, target_tier = ?, provider_endpoint = ?,
+                    estimated_cost_usd = ?, degraded_fallback_used = ?, version = ?,
                     audit_checksum = ?, updated_at = ?
                 WHERE id = ? AND tenant_id = ? AND version = ?
                 """,
                 (
                     payload.status,
                     tier,
+                    endpoint,
+                    cost,
+                    used_fallback,
                     next_ver,
                     checksum,
                     now,
@@ -282,6 +326,9 @@ class HybridBurstRepository:
                     current_ver,
                 ),
             )
+            if cursor.rowcount != 1:
+                self._conn.rollback()
+                raise Batch01ConflictError("Dispatch changed during the update.")
             self._conn.commit()
             row = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F06} WHERE id = ?",
