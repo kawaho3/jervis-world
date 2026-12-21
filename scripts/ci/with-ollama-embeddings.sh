@@ -48,22 +48,23 @@ if [[ $archive == "$work/ollama.tar.zst" ]]; then
     rm -- "$archive"
 fi
 
-# Ensure requests use this process, never a developer's existing server.
-export OLLAMA_HOST=127.0.0.1:11445
-export OLLAMA_MODELS="$work/models"
-export OLLAMA_NO_CLOUD=1
+# Only the local service and its CLI receive OLLAMA_HOST; the rest of the
+# pytest suite must retain normal defaults for its chat engine tests.
+ollama_host=127.0.0.1:11445
+ollama_env=(env "HOME=$work/home" "OLLAMA_HOST=$ollama_host"
+    "OLLAMA_MODELS=$work/models" OLLAMA_NO_CLOUD=1)
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
 export no_proxy="$NO_PROXY"
 ollama="$work/runtime/bin/ollama"
-if curl --silent --max-time 2 "http://$OLLAMA_HOST/api/version" >/dev/null; then
+if curl --silent --max-time 2 "http://$ollama_host/api/version" >/dev/null; then
     echo "The verification Ollama port is already in use." >&2
     exit 1
 fi
-HOME="$work/home" "$ollama" serve >"$work/server.log" 2>&1 &
+"${ollama_env[@]}" "$ollama" serve >"$work/server.log" 2>&1 &
 server_pid=$!
 for (( attempt=0; attempt<60; attempt++ )); do
     kill -0 "$server_pid"
-    if curl --fail --silent --max-time 2 "http://$OLLAMA_HOST/api/version" >/dev/null; then
+    if curl --fail --silent --max-time 2 "http://$ollama_host/api/version" >/dev/null; then
         break
     fi
     sleep 1
@@ -73,9 +74,9 @@ if (( attempt == 60 )); then
     exit 1
 fi
 
-HOME="$work/home" timeout 300 "$ollama" pull "$model_tag"
-HOME="$work/home" "$ollama" cp "$model_tag" "$model:latest"
-curl --fail --silent --show-error --max-time 5 "http://$OLLAMA_HOST/api/tags" |
+"${ollama_env[@]}" timeout 300 "$ollama" pull "$model_tag"
+"${ollama_env[@]}" "$ollama" cp "$model_tag" "$model:latest"
+curl --fail --silent --show-error --max-time 5 "http://$ollama_host/api/tags" |
     python3 -c 'import json, sys
 models = {m["name"]: m["digest"] for m in json.load(sys.stdin)["models"]}
 name, digest = sys.argv[1:]
@@ -83,4 +84,4 @@ if models.get(name) != digest:
     sys.exit(f"Expected {name} digest {digest}, got {models.get(name)}")
 print(f"Verified local embedding model {name} ({digest})")' "$model:latest" "$model_sha"
 
-"$@"
+JERVIS_TEST_DENSE_OLLAMA_URL="http://$ollama_host" "$@"

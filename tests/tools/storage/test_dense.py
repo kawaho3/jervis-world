@@ -31,17 +31,18 @@ from openjarvis.tools.storage.embeddings import OllamaEmbedder
 
 _FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "docs"
 _EMBED_MODEL = "nomic-embed-text"
+_TEST_OLLAMA_URL = "JERVIS_TEST_DENSE_OLLAMA_URL"
 
 
 def _ollama_base_url() -> str:
-    """Resolve the Ollama base URL from ``OLLAMA_HOST``.
+    """Resolve the dense tests' Ollama URL, with a test-only CI override.
 
     The project documents ``OLLAMA_HOST`` as a full URL
     (``http://<remote-ip>:11434``), but Ollama's own convention also
     allows bare ``host`` / ``host:port`` forms — accept all three so
     the probe and the embedder under test agree on one endpoint.
     """
-    host = os.environ.get("OLLAMA_HOST", "")
+    host = os.environ.get(_TEST_OLLAMA_URL) or os.environ.get("OLLAMA_HOST", "")
     if not host:
         return "http://localhost:11434"
     if host.startswith(("http://", "https://")):
@@ -106,6 +107,7 @@ class _FakeTagsResponse:
 
 class TestOllamaProbe:
     def test_base_url_accepts_all_documented_forms(self, monkeypatch):
+        monkeypatch.delenv(_TEST_OLLAMA_URL, raising=False)
         cases = {
             "http://remote:11434": "http://remote:11434",
             "http://remote:11434/": "http://remote:11434",
@@ -118,6 +120,15 @@ class TestOllamaProbe:
             assert _ollama_base_url() == expected, raw
         monkeypatch.delenv("OLLAMA_HOST", raising=False)
         assert _ollama_base_url() == "http://localhost:11434"
+
+    def test_ci_override_only_changes_the_dense_test_endpoint(self, monkeypatch):
+        from openjarvis.engine.ollama import OllamaEngine
+
+        monkeypatch.delenv("OLLAMA_HOST", raising=False)
+        monkeypatch.setenv(_TEST_OLLAMA_URL, "http://127.0.0.1:11445/")
+        assert _ollama_base_url() == "http://127.0.0.1:11445"
+        url = OllamaEngine()._client.base_url
+        assert (url.host, url.port) == ("localhost", 11434)
 
     def test_probe_false_when_server_down(self, monkeypatch):
         def _refuse(url, timeout):
@@ -135,6 +146,7 @@ class TestOllamaProbe:
         assert _ollama_up() is False
 
     def test_probe_true_with_tagged_model_on_configured_url(self, monkeypatch):
+        monkeypatch.delenv(_TEST_OLLAMA_URL, raising=False)
         monkeypatch.setenv("OLLAMA_HOST", "http://remote:9999")
         seen = {}
 
