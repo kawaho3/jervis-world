@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
@@ -80,6 +81,31 @@ def _authenticate(request: Request, required_role: str = "reader") -> AuthPrinci
         ) from exc
 
 
+def _create_record(
+    request: Request, tenant_id: str, idem: str, payload: OpenAIProxyCreateRequest
+) -> tuple[dict[str, Any], bool]:
+    header_tp = request.headers.get("traceparent")
+    try:
+        return _repo(request).create(
+            tenant_id=tenant_id,
+            idempotency_key=idem,
+            payload=payload,
+            header_traceparent=header_tp,
+        )
+    except Batch01ConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
+            headers=_NO_STORE_HEADERS,
+        ) from exc
+    except Batch01ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "VALIDATION_ERROR", "message": str(exc)},
+            headers=_NO_STORE_HEADERS,
+        ) from exc
+
+
 def _build_subrouter(prefix: str) -> APIRouter:
     sub = APIRouter(prefix=prefix, tags=["batch2-f07-openai-proxy"])
 
@@ -115,26 +141,7 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 },
                 headers=_NO_STORE_HEADERS,
             )
-        header_tp = request.headers.get("traceparent")
-        try:
-            record, created = _repo(request).create(
-                tenant_id=principal.tenant_id,
-                idempotency_key=idem,
-                payload=payload,
-                header_traceparent=header_tp,
-            )
-        except Batch01ConflictError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
-                headers=_NO_STORE_HEADERS,
-            ) from exc
-        except Batch01ValidationError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail={"code": "VALIDATION_ERROR", "message": str(exc)},
-                headers=_NO_STORE_HEADERS,
-            ) from exc
+        record, created = _create_record(request, principal.tenant_id, idem, payload)
 
         completion = build_openai_completion_response(record)
         response.status_code = 201 if created else 200
@@ -160,32 +167,16 @@ def _build_subrouter(prefix: str) -> APIRouter:
         }
 
     @sub.post("/stream")
-    async def stream_completion(
+    def stream_completion(
         payload: OpenAIProxyCreateRequest,
         request: Request,
     ) -> StreamingResponse:
         principal = _authenticate(request, required_role="writer")
-        idem = request.headers.get("Idempotency-Key", "").strip() or "stream-auto"
-        header_tp = request.headers.get("traceparent")
-        try:
-            record, _ = _repo(request).create(
-                tenant_id=principal.tenant_id,
-                idempotency_key=idem,
-                payload=payload,
-                header_traceparent=header_tp,
-            )
-        except Batch01ConflictError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
-                headers=_NO_STORE_HEADERS,
-            ) from exc
-        except Batch01ValidationError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail={"code": "VALIDATION_ERROR", "message": str(exc)},
-                headers=_NO_STORE_HEADERS,
-            ) from exc
+        idem = (
+            request.headers.get("Idempotency-Key", "").strip()
+            or f"stream-{uuid4().hex}"
+        )
+        record, _ = _create_record(request, principal.tenant_id, idem, payload)
 
         completion = build_openai_completion_response(record)
 

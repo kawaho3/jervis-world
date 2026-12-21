@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from openjarvis.core.batch2.f07_openai_proxy import (
+    ENTITY_F07,
     EVENT_TYPE_F07,
     OpenAIProxyRepository,
 )
@@ -366,3 +368,62 @@ def test_degraded_circuit_breaker_and_sse_stream(env: dict[str, Any]) -> None:
     assert "event: started" in r_sse.text
     assert "event: delta" in r_sse.text
     assert "event: completed" in r_sse.text
+
+
+@pytest.mark.parametrize(("incoming", "expected"), [("00", "00"), ("81", "01")])
+def test_trace_sampling_survives_replay_across_json_and_sse(env, incoming, expected):
+    client = env["client"]
+    actor = env["alpha_writer"]
+    trace_id = "a" * 32
+    parent = "b" * 16
+    payload = {"model": "fixture", "messages": [{"role": "user", "content": "hello"}]}
+    headers = _hdr(actor, "same", f"00-{trace_id}-{parent}-{incoming}")
+    first = client.post(ROUTE_PREFIX, headers=headers, json=payload)
+    assert first.status_code == 201
+    traceparent = first.headers["traceparent"]
+    version, actual_trace, child, flags = traceparent.split("-")
+    assert (version, actual_trace, flags) == ("00", trace_id, expected)
+    assert child != parent
+    assert first.json()["completion"]["traceparent"] == traceparent
+
+    env["app"].state.batch2_f07_repo = OpenAIProxyRepository(
+        env["app"].state.platform_db_path
+    )
+    replay = client.post(
+        f"{ALIAS_PREFIX}/stream", headers=_hdr(actor, "same"), json=payload
+    )
+    assert replay.status_code == 200
+    assert replay.headers["traceparent"] == traceparent
+    assert first.json()["item"]["id"] in replay.text
+
+
+def test_keyless_proxy_streams_do_not_share_dispatch_identity(env):
+    client = env["client"]
+    headers = _hdr(env["alpha_writer"])
+    url = f"{ROUTE_PREFIX}/stream"
+    payload = {"model": "fixture", "messages": [{"role": "user", "content": "one"}]}
+    first = client.post(url, headers=headers, json=payload)
+    second = client.post(url, headers=headers, json=payload)
+    third = client.post(url, headers=headers, json={**payload, "model": "other"})
+    assert [first.status_code, second.status_code, third.status_code] == [200, 200, 200]
+    traceparents = {r.headers["traceparent"] for r in (first, second, third)}
+    assert len(traceparents) == 3
+
+
+def test_legacy_proxy_table_is_upgraded_without_changing_prior_trace(env):
+    client = env["client"]
+    headers = _hdr(env["alpha_writer"], "existing")
+    payload = {"model": "fixture", "messages": [{"role": "user", "content": "test"}]}
+    first = client.post(ROUTE_PREFIX, headers=headers, json=payload)
+    assert first.status_code == 201
+    expected = first.headers["traceparent"]
+    assert expected.endswith("-01")
+    db = env["app"].state.platform_db_path
+    with sqlite3.connect(db) as conn:
+        conn.execute(f"ALTER TABLE {ENTITY_F07} DROP COLUMN trace_flags")
+    for _ in range(2):
+        env["app"].state.batch2_f07_repo = OpenAIProxyRepository(db)
+        replay = client.post(ROUTE_PREFIX, headers=headers, json=payload)
+        assert replay.status_code == 200
+        assert replay.headers["traceparent"] == expected
+        assert replay.json()["item"]["trace_flags"] == "01"

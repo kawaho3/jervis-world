@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS jervis_world_core_f07_state_f07 (
     model TEXT NOT NULL,
     trace_id TEXT NOT NULL,
     span_id TEXT NOT NULL,
+    trace_flags TEXT NOT NULL DEFAULT '01',
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0.0,

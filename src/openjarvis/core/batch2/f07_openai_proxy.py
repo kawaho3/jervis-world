@@ -8,6 +8,8 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -34,6 +36,7 @@ CREATE TABLE IF NOT EXISTS {ENTITY_F07} (
     model TEXT NOT NULL,
     trace_id TEXT NOT NULL,
     span_id TEXT NOT NULL,
+    trace_flags TEXT NOT NULL DEFAULT '01',
     prompt_tokens INTEGER NOT NULL,
     completion_tokens INTEGER NOT NULL,
     latency_ms DOUBLE PRECISION NOT NULL,
@@ -99,7 +102,9 @@ def parse_or_generate_trace_context(
         span_id = sha256_hex(f"span:{trace_id}:{parent_span_id}:{seed}")[:16]
         if span_id == "0" * 16:
             span_id = "0000000000000001"
-        return trace_id, span_id, f"00-{trace_id}-{span_id}-{flags}"
+        # Version 00 defines only the sampled bit; reserved bits are zeroed.
+        sampled = int(flags, 16) & 1
+        return trace_id, span_id, f"00-{trace_id}-{span_id}-{sampled:02x}"
 
     trace_id = sha256_hex(f"trace:{seed}")[:32]
     if trace_id == "0" * 32:
@@ -130,6 +135,7 @@ def build_openai_completion_response(record: dict[str, Any]) -> dict[str, Any]:
     """Build deterministic OpenAI-compatible chat completion envelope."""
     trace_id = str(record["trace_id"])
     span_id = str(record["span_id"])
+    trace_flags = str(record["trace_flags"])
     prompt_tokens = int(record["prompt_tokens"])
     completion_tokens = int(record["completion_tokens"])
     degraded = bool(record["degraded_fallback_used"])
@@ -156,7 +162,7 @@ def build_openai_completion_response(record: dict[str, Any]) -> dict[str, Any]:
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         },
-        "traceparent": f"00-{trace_id}-{span_id}-01",
+        "traceparent": f"00-{trace_id}-{span_id}-{trace_flags}",
         "otel": {
             "trace_id": trace_id,
             "span_id": span_id,
@@ -189,6 +195,21 @@ class OpenAIProxyRepository:
             self._conn.executescript(_SCHEMA_SQL)
             self._conn.commit()
 
+        # Existing local rows emitted -01, so preserve that default on upgrade.
+        with self._write_transaction():
+            columns = self._conn.execute(f"PRAGMA table_info({ENTITY_F07})")
+            if not any(row["name"] == "trace_flags" for row in columns):
+                self._conn.execute(
+                    f"ALTER TABLE {ENTITY_F07} "
+                    "ADD COLUMN trace_flags TEXT NOT NULL DEFAULT '01'"
+                )
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
+
     def set_tenant_degraded(self, tenant_id: str, degraded: bool) -> None:
         with self._lock:
             if degraded:
@@ -217,7 +238,7 @@ class OpenAIProxyRepository:
         payload_hash = sha256_hex(payload_json)
         incoming_tp = payload.traceparent or header_traceparent
 
-        with self._lock:
+        with self._write_transaction():
             existing = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F07} "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
@@ -230,10 +251,11 @@ class OpenAIProxyRepository:
                     )
                 return dict(existing), False
 
-            trace_id, span_id, _ = parse_or_generate_trace_context(
+            trace_id, span_id, outgoing_tp = parse_or_generate_trace_context(
                 incoming_tp,
                 seed=f"{tenant_id}:{idempotency_key}:{payload_hash}",
             )
+            trace_flags = outgoing_tp.rsplit("-", 1)[-1]
             degraded = self.is_tenant_degraded(tenant_id)
             if degraded and not payload.allow_offline_fallback:
                 raise Batch01ValidationError(
@@ -250,16 +272,16 @@ class OpenAIProxyRepository:
             rec_id = f"f07_{uuid.uuid4().hex}"
             status = "DEGRADED" if degraded else "COMPLETED"
             checksum = sha256_hex(
-                f"{rec_id}:{tenant_id}:{payload_hash}:{model}:{trace_id}:{span_id}:1"
+                f"{rec_id}:{tenant_id}:{payload_hash}:{model}:{trace_id}:{span_id}:{trace_flags}:1"
             )
             self._conn.execute(
                 f"""
                 INSERT INTO {ENTITY_F07}
                     (id, tenant_id, idempotency_key, model, trace_id, span_id,
-                     prompt_tokens, completion_tokens, latency_ms, status,
+                     trace_flags, prompt_tokens, completion_tokens, latency_ms, status,
                      version, payload_json, payload_hash, audit_checksum,
                      degraded_fallback_used, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec_id,
@@ -268,6 +290,7 @@ class OpenAIProxyRepository:
                     model,
                     trace_id,
                     span_id,
+                    trace_flags,
                     prompt_tokens,
                     completion_tokens,
                     latency_ms,
@@ -280,7 +303,6 @@ class OpenAIProxyRepository:
                     now,
                 ),
             )
-            self._conn.commit()
             row = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F07} WHERE id = ?",
                 (rec_id,),
