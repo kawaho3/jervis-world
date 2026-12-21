@@ -41,17 +41,6 @@
       "expires": "2026-12-16"
     },
     {
-      "lockfile": "rust/Cargo.lock",
-      "package": "pin-utils",
-      "version": "0.1.0",
-      "advisories": [
-        "RUSTSEC-2026-0441"
-      ],
-      "reason": "The maintained futures dependency graph still includes this macro-only crate. RustSec reports an unmaintained-package notice, not a vulnerability or unsoundness. Track this exact transitive version until upstream removes it.",
-      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0441.html",
-      "expires": "2026-12-16"
-    },
-    {
       "lockfile": "frontend/src-tauri/Cargo.lock",
       "package": "proc-macro-error",
       "version": "1.0.4",
