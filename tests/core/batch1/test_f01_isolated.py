@@ -186,3 +186,55 @@ def test_f01_stream_replays_explicit_key_and_reports_conflict(env) -> None:
     conflict = client.post(url, headers=headers, json={"query": "summarize notes"})
     assert conflict.status_code == 409
     assert conflict.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_f01_balanced_routing_learns_only_from_own_tenant(env) -> None:
+    client = env["client"]
+    alpha = env["alpha_admin"]
+    beta = env["beta_admin"]
+    query = "Review the design and explain the tradeoffs. " * 40
+    before = client.post(
+        F01_PREFIX,
+        headers=_hdr(alpha, "before-history"),
+        json={"query": query, "priority": "balanced"},
+    )
+    assert before.status_code == 201
+    assert before.json()["item"]["selected_provider"] == "anthropic"
+    for n in range(5):
+        sample = client.post(
+            F01_PREFIX,
+            headers=_hdr(alpha, f"history-{n}"),
+            json={"query": f"{query}{n}", "priority": "cost"},
+        )
+        assert sample.status_code == 201
+        item = sample.json()["item"]
+        assert item["selected_provider"] == "local-vllm"
+        finished = client.put(
+            f"{F01_PREFIX}/{item['id']}",
+            headers=_hdr(alpha),
+            json={"expected_version": item["version"], "status": "COMPLETED"},
+        )
+        assert finished.status_code == 200
+
+    def select(key, priority, idem):
+        response = client.post(
+            F01_PREFIX,
+            headers=_hdr(key, idem),
+            json={"query": query, "priority": priority},
+        )
+        assert response.status_code == 201
+        return response.json()["item"]["selected_provider"]
+
+    assert select(alpha, "balanced", "balanced") == "local-vllm"
+    replay = client.post(
+        F01_PREFIX,
+        headers=_hdr(alpha, "before-history"),
+        json={"query": query, "priority": "balanced"},
+    )
+    assert replay.status_code == 200
+    assert replay.json()["item"] == before.json()["item"]
+    assert select(beta, "balanced", "balanced") == "anthropic"
+    assert select(alpha, "quality", "quality") == "anthropic"
+
+    env["client"].app.state.batch1_f01_repo.set_tenant_degraded("tenant-alpha", True)
+    assert select(alpha, "balanced", "degraded") == "local-ollama"

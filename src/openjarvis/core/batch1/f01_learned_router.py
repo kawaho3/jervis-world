@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -22,6 +23,16 @@ from openjarvis.core.platform_auth import resolve_platform_db_path, sha256_hex
 
 EVENT_TYPE_F01 = "com.kestrel.r38.learned_multi_provider_ai_model_router.v1"
 ENTITY_F01 = "jervis_world_core_f01_state_f01"
+
+# Only route to supported pairs. Historical rows can contain operator-edited
+# model names; those are not evidence for a configured provider/model pair.
+_BALANCED_MODELS = {
+    "llama-3.1-8b-instruct": "local-vllm",
+    "claude-3-7-sonnet": "anthropic",
+    "gemini-2.5-flash": "google",
+}
+_LEARNING_WINDOW = 200
+
 
 _SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS {ENTITY_F01} (
@@ -89,6 +100,22 @@ def score_and_select_model(
     return ("google", "gemini-2.5-flash", score)
 
 
+@dataclass(frozen=True)
+class _Outcome:
+    query: str
+    model: str
+    outcome: str
+    feedback: float | None = None
+
+
+@dataclass(frozen=True)
+class _TenantOutcomes:
+    samples: list[_Outcome]
+
+    def list_traces(self) -> list[_Outcome]:
+        return self.samples
+
+
 class LearnedRouterRepository:
     """Thread-safe SQLite WAL repository for R38-F01 route decisions."""
 
@@ -124,6 +151,51 @@ class LearnedRouterRepository:
             return tenant_id in self._degraded_tenants or self.breaker.is_open(
                 tenant_id
             )
+
+    def _learned_balanced_model(self, tenant_id: str, query: str) -> str | None:
+        """Select from this tenant's recent, explicitly recorded outcomes."""
+        from openjarvis.learning.routing._utils import classify_query
+        from openjarvis.learning.routing.learned_router import LearnedRouterPolicy
+
+        rows = self._conn.execute(
+            "SELECT query, selected_model, selected_provider, status "
+            f"FROM {ENTITY_F01} "
+            "WHERE tenant_id = ? AND status IN ('COMPLETED', 'DEGRADED') "
+            "AND degraded_fallback_used = 0 ORDER BY updated_at DESC, id DESC LIMIT ?",
+            (tenant_id, _LEARNING_WINDOW),
+        ).fetchall()
+        if not rows:
+            return None
+        category = classify_query(query)
+        samples = [
+            _Outcome(
+                str(row["query"]),
+                str(row["selected_model"]),
+                "success" if row["status"] == "COMPLETED" else "failure",
+            )
+            for row in rows
+            if _BALANCED_MODELS.get(row["selected_model"]) == row["selected_provider"]
+            and classify_query(row["query"]) == category
+        ]
+        policy = LearnedRouterPolicy()
+        if len(samples) < policy.min_samples:
+            return None
+
+        # The batch learner requires enough samples per candidate. Discard
+        # candidates with a majority of failed outcomes before ranking.
+        eligible_models = set()
+        for model in _BALANCED_MODELS:
+            outcomes = [sample.outcome for sample in samples if sample.model == model]
+            if len(outcomes) >= policy.min_samples and (
+                outcomes.count("success") * 2 >= len(outcomes)
+            ):
+                eligible_models.add(model)
+        if not eligible_models:
+            return None
+        policy.update(
+            _TenantOutcomes([s for s in samples if s.model in eligible_models])
+        )
+        return policy.policy_map.get(category)
 
     def create(
         self,
@@ -161,6 +233,10 @@ class LearnedRouterRepository:
                 priority=payload.priority,
                 degraded=degraded,
             )
+            if not degraded and payload.priority == "balanced":
+                learned_model = self._learned_balanced_model(tenant_id, payload.query)
+                if learned_model:
+                    provider, model = _BALANCED_MODELS[learned_model], learned_model
             now = time.time()
             rec_id = f"f01_{uuid.uuid4().hex}"
             status = "DEGRADED" if degraded else "ROUTED"
