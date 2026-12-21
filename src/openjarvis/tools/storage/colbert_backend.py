@@ -89,13 +89,15 @@ class ColBERTMemory(MemoryBackend):
 
     # -- encoding -----------------------------------------------------------
 
-    def _encode(self, text: str) -> Any:
+    def _encode(self, text: str, *, document: bool = False) -> Any:
         """Encode *text* to token-level embeddings.
 
         Returns a 2-D ``torch.Tensor`` of shape
         ``(num_tokens, embedding_dim)``.
         """
         self._load_checkpoint()
+        if document:
+            return self._checkpoint_obj.docFromText([text], keep_dims=False)[0]
         embs = self._checkpoint_obj.queryFromText([text])
         # queryFromText returns (batch, tokens, dim) — squeeze batch
         return embs[0]
@@ -153,13 +155,14 @@ class ColBERTMemory(MemoryBackend):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Persist *content* and return a unique document id."""
+        embedding = self._encode(content, document=True)
         doc_id = uuid.uuid4().hex
         self._documents[doc_id] = (
             content,
             source,
             metadata or {},
         )
-        self._embeddings[doc_id] = self._encode(content)
+        self._embeddings[doc_id] = embedding
 
         bus = get_event_bus()
         bus.publish(

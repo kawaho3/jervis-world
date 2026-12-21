@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from openjarvis.core.registry import MemoryRegistry
@@ -63,7 +65,12 @@ def _make_backend(key, tmp_path):
             "openjarvis.tools.storage.colbert_backend",
             exc_type=ImportError,
         )
-        return mod.ColBERTMemory(db_path=str(tmp_path / "colbert"))
+        checkpoint = os.getenv("JERVIS_TEST_COLBERT_DIR")
+        return (
+            mod.ColBERTMemory(checkpoint=checkpoint)
+            if checkpoint
+            else mod.ColBERTMemory()
+        )
     elif key == "hybrid":
         mod = pytest.importorskip(
             "openjarvis.tools.storage.hybrid",
