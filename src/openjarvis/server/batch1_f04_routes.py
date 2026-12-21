@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
@@ -77,6 +78,35 @@ def _authenticate(request: Request, required_role: str = "reader") -> AuthPrinci
         ) from exc
 
 
+def _create_budget(
+    request: Request, tenant_id: str, idem: str, payload: TokenBudgetCreateRequest
+) -> tuple[dict[str, Any], bool]:
+    try:
+        return _repo(request).create(
+            tenant_id=tenant_id,
+            idempotency_key=idem,
+            payload=payload,
+        )
+    except BudgetExceededError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "BUDGET_EXCEEDED", "message": str(exc)},
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+    except Batch01ConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+    except Batch01ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "VALIDATION_ERROR", "message": str(exc)},
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+
+
 def _build_subrouter(prefix: str) -> APIRouter:
     sub = APIRouter(prefix=prefix, tags=["batch1-f04-token-budget"])
 
@@ -110,30 +140,7 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 },
                 headers={"Cache-Control": "no-store"},
             )
-        try:
-            record, created = _repo(request).create(
-                tenant_id=principal.tenant_id,
-                idempotency_key=idem,
-                payload=payload,
-            )
-        except BudgetExceededError as exc:
-            raise HTTPException(
-                status_code=429,
-                detail={"code": "BUDGET_EXCEEDED", "message": str(exc)},
-                headers={"Cache-Control": "no-store"},
-            ) from exc
-        except Batch01ConflictError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
-                headers={"Cache-Control": "no-store"},
-            ) from exc
-        except Batch01ValidationError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail={"code": "VALIDATION_ERROR", "message": str(exc)},
-                headers={"Cache-Control": "no-store"},
-            ) from exc
+        record, created = _create_budget(request, principal.tenant_id, idem, payload)
 
         response.status_code = 201 if created else 200
         envelope = build_cloudevent(
@@ -150,17 +157,16 @@ def _build_subrouter(prefix: str) -> APIRouter:
         return {"created": created, "item": record, "event": envelope}
 
     @sub.post("/stream")
-    async def stream_budget(
+    def stream_budget(
         payload: TokenBudgetCreateRequest,
         request: Request,
     ) -> StreamingResponse:
         principal = _authenticate(request, required_role="writer")
-        idem = request.headers.get("Idempotency-Key", "").strip() or "stream-auto"
-        record, _ = _repo(request).create(
-            tenant_id=principal.tenant_id,
-            idempotency_key=idem,
-            payload=payload,
+        idem = (
+            request.headers.get("Idempotency-Key", "").strip()
+            or f"stream-{uuid4().hex}"
         )
+        record, _ = _create_budget(request, principal.tenant_id, idem, payload)
 
         async def _events() -> AsyncIterator[str]:
             yield f"event: started\ndata: {json.dumps({'feature': 'R38-F04'})}\n\n"

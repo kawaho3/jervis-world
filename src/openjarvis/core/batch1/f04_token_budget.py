@@ -7,6 +7,8 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -100,6 +102,14 @@ class TokenBudgetRepository:
             self._conn.executescript(_SCHEMA_SQL)
             self._conn.commit()
 
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        # The budget row and its append-only ledger must share one transaction
+        # across both reads and writes, even with separate API workers.
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
+
     def total_ledger_consumed(self, tenant_id: str, budget_id: str) -> int:
         with self._lock:
             row = self._conn.execute(
@@ -124,7 +134,7 @@ class TokenBudgetRepository:
         payload_json = canonical_json(payload_dict)
         payload_hash = sha256_hex(payload_json)
 
-        with self._lock:
+        with self._write_transaction():
             existing = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F04} "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
@@ -193,7 +203,6 @@ class TokenBudgetRepository:
                         now,
                     ),
                 )
-            self._conn.commit()
             row = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F04} WHERE id = ?",
                 (rec_id,),
@@ -224,7 +233,7 @@ class TokenBudgetRepository:
         tenant_id: str,
         payload: TokenBudgetUpdateRequest,
     ) -> Optional[dict[str, Any]]:
-        with self._lock:
+        with self._write_transaction():
             existing = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F04} WHERE id = ?",
                 (item_id,),
@@ -293,7 +302,6 @@ class TokenBudgetRepository:
                         now,
                     ),
                 )
-            self._conn.commit()
             row = self._conn.execute(
                 f"SELECT * FROM {ENTITY_F04} WHERE id = ?",
                 (item_id,),
@@ -302,7 +310,7 @@ class TokenBudgetRepository:
 
     def delete(self, *, item_id: str, tenant_id: str) -> Optional[bool]:
         """Soft-delete budget row while NEVER refunding or erasing ledger rows."""
-        with self._lock:
+        with self._write_transaction():
             existing = self._conn.execute(
                 f"SELECT tenant_id, status FROM {ENTITY_F04} WHERE id = ?",
                 (item_id,),
@@ -317,5 +325,4 @@ class TokenBudgetRepository:
                 "WHERE id = ? AND tenant_id = ?",
                 (now, item_id, tenant_id),
             )
-            self._conn.commit()
             return True
