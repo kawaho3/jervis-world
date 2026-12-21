@@ -102,10 +102,13 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.97.0"
         run: |
           set -euo pipefail
+          uv sync --locked --python 3.13 --extra dev --extra server --extra framework-comparison \
+            --extra inference-cloud --group desktop-native --group verification-faiss --group verification-tensor \
+            --extra memory-bm25 --extra security-signing --extra sandbox-wasm --extra dashboard
+          uv pip install --python .venv/bin/python --no-deps --require-hashes -r scripts/ci/verification-torch.txt
+          .venv/bin/python -c 'import torch; assert torch.version.cuda is None, "Expected a CPU-only torch wheel"'
           bash scripts/ci/with-ollama-embeddings.sh \
-            uv run --locked --extra dev --extra server --extra framework-comparison --extra inference-cloud --group desktop-native --group verification-faiss \
-            --extra memory-bm25 --extra security-signing --extra sandbox-wasm --extra dashboard \
-            python scripts/ci/run_pytest_json.py \
+            .venv/bin/python scripts/ci/run_pytest_json.py \
             --output /tmp/pytest-report.json -- \
             tests/ -m "not live and not cloud and not hub" -rs
 

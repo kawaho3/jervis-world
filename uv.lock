@@ -4843,10 +4843,20 @@ desktop-native = [
 dev = [
     { name = "maturin" },
 ]
-
 verification-faiss = [
     { name = "faiss-cpu" },
     { name = "numpy" },
+]
+verification-tensor = [
+    { name = "filelock" },
+    { name = "fsspec" },
+    { name = "jinja2" },
+    { name = "networkx" },
+    { name = "safetensors" },
+    { name = "setuptools" },
+    { name = "sympy" },
+    { name = "transformers" },
+    { name = "typing-extensions" },
 ]
 
 [package.metadata]
@@ -4976,11 +4986,22 @@ provides-extras = ["afm", "browser", "channel-discord", "channel-gmail", "channe
 
 [package.metadata.requires-dev]
 desktop-native = [{ name = "openjarvis-rust", directory = "rust/crates/openjarvis-python" }]
+dev = [{ name = "maturin", specifier = ">=1.12.6" }]
 verification-faiss = [
     { name = "faiss-cpu", specifier = ">=1.7" },
     { name = "numpy", specifier = ">=1.24" },
 ]
-dev = [{ name = "maturin", specifier = ">=1.12.6" }]
+verification-tensor = [
+    { name = "filelock" },
+    { name = "fsspec", specifier = ">=0.8.5" },
+    { name = "jinja2" },
+    { name = "networkx", specifier = ">=2.5.1" },
+    { name = "safetensors" },
+    { name = "setuptools", specifier = ">=77.0.3" },
+    { name = "sympy", specifier = ">=1.13.3" },
+    { name = "transformers" },
+    { name = "typing-extensions", specifier = ">=4.10.0" },
+]
 
 [[package]]
 name = "openjarvis-rust"
