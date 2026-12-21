@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -142,3 +143,46 @@ def test_f01_crud_idempotency_optimistic_lock_and_tenant_isolation(
         client.get(f"{F01_PREFIX}/{item_id}", headers=_hdr(alpha_admin)).status_code
         == 404
     )
+
+
+def _completed_event(response) -> dict[str, Any]:
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    started, completed = response.text.strip().split("\n\n")
+    assert started.splitlines() == [
+        "event: started",
+        'data: {"feature": "R38-F01"}',
+    ]
+    event, data = completed.splitlines()
+    assert event == "event: completed"
+    assert data.startswith("data: ")
+    return json.loads(data.removeprefix("data: "))
+
+
+def test_f01_stream_without_key_creates_independent_decisions(env) -> None:
+    client = env["client"]
+    headers = _hdr(env["alpha_admin"])
+    first = client.post(
+        f"{F01_PREFIX}/stream", headers=headers, json={"query": "write a function"}
+    )
+    second = client.post(
+        f"{F01_PREFIX}/stream", headers=headers, json={"query": "summarize these notes"}
+    )
+    first_id = _completed_event(first)["id"]
+    second_id = _completed_event(second)["id"]
+    assert first_id != second_id
+    assert client.get(f"{F01_PREFIX}/{first_id}", headers=headers).status_code == 200
+    assert client.get(f"{F01_PREFIX}/{second_id}", headers=headers).status_code == 200
+
+
+def test_f01_stream_replays_explicit_key_and_reports_conflict(env) -> None:
+    client = env["client"]
+    headers = _hdr(env["alpha_admin"], "explicit-stream-key")
+    url = f"{F01_PREFIX}/stream"
+    body = {"query": "write a function"}
+    original = _completed_event(client.post(url, headers=headers, json=body))
+    replay = _completed_event(client.post(url, headers=headers, json=body))
+    assert original["id"] == replay["id"]
+    conflict = client.post(url, headers=headers, json={"query": "summarize notes"})
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
