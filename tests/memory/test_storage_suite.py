@@ -40,7 +40,24 @@ def _make_backend(key, tmp_path):
             "openjarvis.tools.storage.faiss_backend",
             exc_type=ImportError,
         )
-        return mod.FAISSMemory(db_path=str(tmp_path / "faiss"))
+        import numpy as np
+
+        from openjarvis.tools.storage.embeddings import Embedder
+
+        class TokenEmbedder(Embedder):
+            """Supply local feature vectors while exercising the real FAISS index."""
+
+            def dim(self):
+                return 4
+
+            def embed(self, texts):
+                features = ("python", "content", "first", "second")
+                return np.array(
+                    [[text.lower().count(word) for word in features] for text in texts],
+                    dtype=np.float32,
+                ).reshape(len(texts), self.dim())
+
+        return mod.FAISSMemory(embedder=TokenEmbedder())
     elif key == "colbert":
         mod = pytest.importorskip(
             "openjarvis.tools.storage.colbert_backend",

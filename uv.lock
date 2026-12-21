@@ -4844,6 +4844,11 @@ dev = [
     { name = "maturin" },
 ]
 
+verification-faiss = [
+    { name = "faiss-cpu" },
+    { name = "numpy" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.4" },
@@ -4971,6 +4976,10 @@ provides-extras = ["afm", "browser", "channel-discord", "channel-gmail", "channe
 
 [package.metadata.requires-dev]
 desktop-native = [{ name = "openjarvis-rust", directory = "rust/crates/openjarvis-python" }]
+verification-faiss = [
+    { name = "faiss-cpu", specifier = ">=1.7" },
+    { name = "numpy", specifier = ">=1.24" },
+]
 dev = [{ name = "maturin", specifier = ">=1.12.6" }]
 
 [[package]]

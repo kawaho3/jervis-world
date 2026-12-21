@@ -325,3 +325,6 @@ dev = [
 desktop-native = [
     "openjarvis-rust",
 ]
+# Exercise the native FAISS index in offline CI with deterministic test vectors.
+# Unlike the published memory-faiss extra, this does not install a model or torch.
+verification-faiss = ["faiss-cpu>=1.7", "numpy>=1.24"]
