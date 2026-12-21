@@ -126,10 +126,17 @@ case "$ARCHIVE_TYPE" in
     zip)
         if command -v unzip >/dev/null 2>&1; then
             unzip -q "$ARCHIVE_FILE" -d "$OLLAMA_TMP_DIR"
-        elif command -v tar.exe >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
-            # Git Bash on Windows ARM64 may omit unzip. Windows tar.exe
-            # (bsdtar) can extract ZIPs and expects native Windows paths.
-            tar.exe -xf "$(cygpath -w "$ARCHIVE_FILE")" -C "$(cygpath -w "$OLLAMA_TMP_DIR")"
+        elif command -v cygpath >/dev/null 2>&1; then
+            # Select Windows bsdtar explicitly: Git Bash can shadow it
+            # with GNU tar, which does not support ZIP archives.
+            WINDOWS_TAR="$(cygpath -u "${SYSTEMROOT:-${SystemRoot:-C:/Windows}}")/System32/tar.exe"
+            if [ ! -x "$WINDOWS_TAR" ]; then
+                echo "Windows system tar.exe was not found." >&2
+                exit 1
+            fi
+            # Bash opens the archive, so tar cannot misread a drive letter
+            # as the host portion of a remote archive path.
+            (cd "$OLLAMA_TMP_DIR" && "$WINDOWS_TAR" -xf - < "$ARCHIVE_FILE")
         else
             echo "ZIP extraction requires unzip or Windows tar.exe with cygpath." >&2
             exit 1
