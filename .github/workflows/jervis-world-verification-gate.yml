@@ -103,6 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           uv run --locked --extra dev --extra server --extra framework-comparison --extra inference-cloud --group desktop-native \
+            --extra memory-bm25 --extra security-signing --extra sandbox-wasm --extra dashboard \
             python scripts/ci/run_pytest_json.py \
             --output /tmp/pytest-report.json -- \
             tests/ -m "not live and not cloud and not hub" -rs
