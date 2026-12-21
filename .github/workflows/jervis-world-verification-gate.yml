@@ -104,7 +104,8 @@ jobs:
           set -euo pipefail
           uv run --locked --extra dev --extra server --extra framework-comparison --extra inference-cloud --group desktop-native \
             python scripts/ci/run_pytest_json.py \
-            --output /tmp/pytest-report.json
+            --output /tmp/pytest-report.json -- \
+            tests/ -m "not live and not cloud and not hub" -rs
 
       - name: Validate JSON test report
         run: |
