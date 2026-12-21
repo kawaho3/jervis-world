@@ -95,16 +95,13 @@ class TestStorageSuiteCore:
         assert len(results) <= 3
 
     def test_delete_document(self, backend_key, tmp_path):
-        if backend_key == "bm25":
-            pytest.skip("Rust BM25Memory PyO3 bindings do not expose delete()")
         backend = _make_backend(backend_key, tmp_path)
         doc_id = backend.store("content to delete")
         assert backend.delete(doc_id) is True
         assert backend.delete(doc_id) is False  # already deleted
+        assert backend.retrieve("content to delete") == []
 
     def test_clear_all(self, backend_key, tmp_path):
-        if backend_key == "bm25":
-            pytest.skip("Rust BM25Memory PyO3 bindings do not expose clear()")
         backend = _make_backend(backend_key, tmp_path)
         backend.store("first document")
         backend.store("second document")
@@ -171,16 +168,13 @@ class TestStorageSuiteOptional:
         assert "Python" in results[0].content
 
     def test_delete_document(self, backend_key, tmp_path):
-        if backend_key == "hybrid":
-            pytest.skip("HybridMemory sub-backend BM25 lacks delete()")
         backend = _make_backend(backend_key, tmp_path)
         doc_id = backend.store("content to delete")
         assert backend.delete(doc_id) is True
         assert backend.delete(doc_id) is False
+        assert backend.retrieve("content to delete") == []
 
     def test_clear_all(self, backend_key, tmp_path):
-        if backend_key == "hybrid":
-            pytest.skip("HybridMemory sub-backend BM25 lacks clear()")
         backend = _make_backend(backend_key, tmp_path)
         backend.store("first document")
         backend.store("second document")
