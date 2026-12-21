@@ -1,9 +1,8 @@
 """R38-F24: R01 Deterministic PDF & Branded Report Export.
 
 Provides a deterministic Template-to-HTML/AST serializer with HTML escaping
-for XSS prevention, SHA-256 canonical digest verification, P95 render SLA
-evaluation (< 900ms), and SQLite WAL persistence with tenant isolation,
-idempotency, and optimistic locking.
+for XSS prevention, SHA-256 canonical digest verification, and an offline HTML
+fallback. SQLite WAL persistence supports tenant isolation and optimistic locking.
 """
 
 from __future__ import annotations
@@ -23,15 +22,23 @@ from openjarvis.core.batch1._shared import (
     AdaptiveTokenBucketLimiter,
     Batch01ConflictError,
     Batch01ValidationError,
-    SlidingWindowCircuitBreaker,
     canonical_json,
 )
 
 EVENT_TYPE_F24 = "com.kestrel.r38.r01_deterministic_pdf_branded_report_export.v1"
 SLA_RENDER_MS = 900.0
 ALLOWED_FORMATS = ("pdf_a", "pdf", "html")
-ALLOWED_JOB_STATES = ("QUEUED", "RENDERED", "FAILED")
-ALLOWED_STATUSES = ("queued", "rendered", "failed", "archived")
+_THEMES = {
+    "kestrel-dark": "--brand-bg:#111827;--brand-text:#f3f4f6;--brand-accent:#93c5fd",
+    "kestrel-light": "--brand-bg:#fff;--brand-text:#182233;--brand-accent:#244e88",
+}
+_STYLE = (
+    "body{margin:0;background:var(--brand-bg);color:var(--brand-text);"
+    "font:1rem/1.5 system-ui,sans-serif}"
+    "main{max-width:48rem;margin:auto;padding:2rem}"
+    "h1,h2{color:var(--brand-accent);overflow-wrap:anywhere}"
+    "p{white-space:pre-wrap;overflow-wrap:anywhere}"
+)
 
 
 class PdfExportCreateRequest(BaseModel):
@@ -61,7 +68,6 @@ def serialize_deterministic_html(
     brand_theme: str,
     export_format: str,
     sections: list[dict[str, str]],
-    render_latency_ms: float,
 ) -> dict[str, Any]:
     """Serialize report AST sections into canonical, XSS-safe HTML and SHA-256."""
     if export_format not in ALLOWED_FORMATS:
@@ -86,21 +92,24 @@ def serialize_deterministic_html(
         )
 
     joined_sections = "".join(section_blocks)
+    theme = _THEMES.get(brand_theme.strip(), _THEMES["kestrel-light"])
     canonical_html = (
         "<!DOCTYPE html>"
         f'<html lang="en" data-format="{esc_format}" '
         f'data-theme="{esc_theme}" data-template="{esc_template}">'
-        f'<head><meta charset="utf-8"><title>{esc_template}</title></head>'
-        f"<body><main>{joined_sections}</main></body>"
+        '<head><meta charset="utf-8">'
+        '<meta http-equiv="Content-Security-Policy" '
+        "content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+        f"<title>{esc_template}</title>"
+        f"<style>:root{{{theme}}}{_STYLE}</style></head>"
+        f"<body><main><h1>{esc_template}</h1>{joined_sections}</main></body>"
         "</html>"
     )
     digest = hashlib.sha256(canonical_html.encode("utf-8")).hexdigest()
-    sla_met = render_latency_ms < SLA_RENDER_MS
     return {
         "canonical_html": canonical_html,
         "deterministic_html_sha256": digest,
         "ast_sections_count": len(sections),
-        "sla_met": sla_met,
     }
 
 
@@ -110,8 +119,6 @@ class PdfExportRepository:
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
         self._lock = threading.RLock()
-        self._degraded_tenants: set[str] = set()
-        self.circuit_breaker = SlidingWindowCircuitBreaker()
         self.rate_limiter = AdaptiveTokenBucketLimiter()
         self._init_schema()
 
@@ -161,6 +168,14 @@ class PdfExportRepository:
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        stored = json.loads(row["payload_json"])
+        # Older records also contain HTML only, but let clients supply a fake
+        # PDF latency. Do not expose that historical value as a measurement.
+        measured = stored.get("actual_export_format") == "html"
+        fallback = row["export_format"] != "html"
+        status = "degraded" if fallback else "rendered"
+        if row["status"] == "archived":
+            status = "archived"
         return {
             "id": row["id"],
             "tenant_id": row["tenant_id"],
@@ -170,15 +185,16 @@ class PdfExportRepository:
             "export_format": row["export_format"],
             "ast_sections_count": int(row["ast_sections_count"]),
             "deterministic_html_sha256": row["deterministic_html_sha256"],
-            "render_latency_ms": float(row["render_latency_ms"]),
-            "sla_met": bool(row["sla_met"]),
-            "job_state": row["job_state"],
-            "status": row["status"],
+            "actual_export_format": "html",
+            "render_latency_ms": float(row["render_latency_ms"]) if measured else None,
+            "sla_met": False,  # HTML serialization does not satisfy the PDF/A SLA.
+            "job_state": "FALLBACK" if fallback else "RENDERED",
+            "status": status,
             "version": int(row["version"]),
-            "payload": json.loads(row["payload_json"]),
+            "payload": stored,
             "payload_hash": row["payload_hash"],
             "audit_checksum": row["audit_checksum"],
-            "degraded_fallback_used": bool(row["degraded_fallback_used"]),
+            "degraded_fallback_used": fallback,
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
         }
@@ -202,6 +218,7 @@ class PdfExportRepository:
         payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT * FROM jervis_world_document_export_jobs_f24 "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
@@ -214,28 +231,22 @@ class PdfExportRepository:
                     )
                 return self._row_to_dict(existing), False
 
+            started = time.perf_counter()
             rendered = serialize_deterministic_html(
                 template_name=payload.template_name,
                 brand_theme=payload.brand_theme,
-                export_format=payload.export_format,
+                export_format="html",
                 sections=payload.sections,
-                render_latency_ms=payload.render_latency_ms,
             )
+            elapsed_ms = (time.perf_counter() - started) * 1000
             record_id = f"f24_{uuid.uuid4().hex[:16]}"
             now = time.time()
-            degraded = 1 if self.circuit_breaker.is_open(tenant_id) else 0
-            sla_int = 1 if rendered["sla_met"] else 0
-            job_state = "RENDERED"
-            status = "rendered"
-
-            if not rendered["sla_met"]:
-                self._degraded_tenants.add(tenant_id)
-                self.circuit_breaker.record_failure(tenant_id)
-            else:
-                self._degraded_tenants.discard(tenant_id)
-                self.circuit_breaker.record_success(tenant_id)
+            degraded = payload.export_format != "html"
+            job_state = "FALLBACK" if degraded else "RENDERED"
+            status = "degraded" if degraded else "rendered"
 
             stored_payload = {
+                "actual_export_format": "html",
                 "rendered_html": rendered["canonical_html"],
                 "metadata": payload.metadata,
             }
@@ -267,8 +278,8 @@ class PdfExportRepository:
                     payload.export_format,
                     rendered["ast_sections_count"],
                     digest,
-                    float(payload.render_latency_ms),
-                    sla_int,
+                    elapsed_ms,
+                    0,
                     job_state,
                     status,
                     1,
@@ -312,17 +323,12 @@ class PdfExportRepository:
         tenant_id: str,
         payload: PdfExportUpdateRequest,
     ) -> dict[str, Any] | None:
-        if payload.status is not None and payload.status not in ALLOWED_STATUSES:
-            raise Batch01ValidationError(
-                f"Invalid status '{payload.status}'. "
-                f"Allowed: {sorted(ALLOWED_STATUSES)}."
-            )
-        if (
-            payload.job_state is not None
-            and payload.job_state not in ALLOWED_JOB_STATES
-        ):
-            raise Batch01ValidationError(f"Invalid job_state '{payload.job_state}'.")
+        if payload.status not in (None, "archived"):
+            raise Batch01ValidationError("Only archiving may change export status.")
+        if payload.job_state is not None or payload.render_latency_ms is not None:
+            raise Batch01ValidationError("Export state and timing are server-managed.")
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM jervis_world_document_export_jobs_f24 WHERE id = ?",
                 (item_id,),
@@ -337,13 +343,6 @@ class PdfExportRepository:
                     f"actual {row['version']}."
                 )
 
-            new_latency = (
-                float(payload.render_latency_ms)
-                if payload.render_latency_ms is not None
-                else float(row["render_latency_ms"])
-            )
-            new_sla_int = 1 if new_latency < SLA_RENDER_MS else 0
-            new_job_state = payload.job_state or row["job_state"]
             new_status = payload.status or row["status"]
             existing_payload = json.loads(row["payload_json"])
             if payload.metadata is not None:
@@ -351,20 +350,15 @@ class PdfExportRepository:
             new_payload_json = canonical_json(existing_payload)
             new_version = int(row["version"]) + 1
             new_checksum = hashlib.sha256(
-                f"{item_id}:{tenant_id}:{new_version}:{new_job_state}:"
-                f"{new_status}:{new_sla_int}".encode("utf-8")
+                f"{item_id}:{tenant_id}:{new_version}:{new_status}".encode("utf-8")
             ).hexdigest()
 
             conn.execute(
                 "UPDATE jervis_world_document_export_jobs_f24 "
-                "SET render_latency_ms = ?, sla_met = ?, job_state = ?, "
-                "status = ?, version = ?, payload_json = ?, "
+                "SET status = ?, version = ?, payload_json = ?, "
                 "audit_checksum = ?, updated_at = ? "
                 "WHERE id = ? AND version = ?",
                 (
-                    new_latency,
-                    new_sla_int,
-                    new_job_state,
                     new_status,
                     new_version,
                     new_payload_json,

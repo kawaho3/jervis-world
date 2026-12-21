@@ -93,11 +93,10 @@ def _build_subrouter(prefix: str) -> APIRouter:
 
     @sub.get("/health")
     def health(request: Request) -> dict[str, Any]:
-        repo = _repo(request)
         return {
             "status": "ok",
             "feature": "R38-F24",
-            "degraded_tenants": len(repo._degraded_tenants),
+            "available_export_formats": ["html"],
         }
 
     @sub.get("")
@@ -158,6 +157,8 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 "created": created,
                 "export_format": record["export_format"],
                 "deterministic_html_sha256": record["deterministic_html_sha256"],
+                "actual_export_format": record["actual_export_format"],
+                "degraded_fallback_used": record["degraded_fallback_used"],
                 "sla_met": record["sla_met"],
                 "job_state": record["job_state"],
             },
@@ -221,6 +222,23 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 headers={"Cache-Control": "no-store"},
             )
         return {"item": item}
+
+    @sub.get("/items/{item_id}/artifact")
+    @sub.get("/{item_id}/artifact")
+    def download_artifact(item_id: str, request: Request) -> Response:
+        record = get_item(item_id, request)["item"]
+        return Response(
+            record["payload"]["rendered_html"],
+            media_type="text/html",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'attachment; filename="report.html"',
+                "Content-Security-Policy": (
+                    "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+                ),
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @sub.put("/items/{item_id}")
     @sub.put("/{item_id}")
