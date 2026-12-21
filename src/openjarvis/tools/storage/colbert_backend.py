@@ -72,6 +72,17 @@ class ColBERTMemory(MemoryBackend):
         if self._checkpoint_loaded:
             return
 
+        from transformers import __version__ as transformers_version
+
+        if int(transformers_version.split(".", 1)[0]) >= 5:
+            from openjarvis.tools.storage._colbert_bert import BertColbertCheckpoint
+
+            self._checkpoint_obj = BertColbertCheckpoint(
+                self._checkpoint_name, device=self._device
+            )
+            self._checkpoint_loaded = True
+            return
+
         from colbert.infra import ColBERTConfig
         from colbert.modeling.checkpoint import (
             Checkpoint as _Checkpoint,
@@ -96,6 +107,9 @@ class ColBERTMemory(MemoryBackend):
         ``(num_tokens, embedding_dim)``.
         """
         self._load_checkpoint()
+        modern_encode = getattr(self._checkpoint_obj, "encode", None)
+        if modern_encode is not None:
+            return modern_encode(text, document=document)
         if document:
             return self._checkpoint_obj.docFromText([text], keep_dims=False)[0]
         embs = self._checkpoint_obj.queryFromText([text])

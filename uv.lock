@@ -4843,6 +4843,9 @@ desktop-native = [
 dev = [
     { name = "maturin" },
 ]
+verification-colbert = [
+    { name = "colbert-ai" },
+]
 verification-faiss = [
     { name = "faiss-cpu" },
     { name = "numpy" },
@@ -4987,6 +4990,7 @@ provides-extras = ["afm", "browser", "channel-discord", "channel-gmail", "channe
 [package.metadata.requires-dev]
 desktop-native = [{ name = "openjarvis-rust", directory = "rust/crates/openjarvis-python" }]
 dev = [{ name = "maturin", specifier = ">=1.12.6" }]
+verification-colbert = [{ name = "colbert-ai", specifier = ">=0.2" }]
 verification-faiss = [
     { name = "faiss-cpu", specifier = ">=1.7" },
     { name = "numpy", specifier = ">=1.24" },

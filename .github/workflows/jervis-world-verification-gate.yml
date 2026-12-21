@@ -103,12 +103,13 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --locked --python 3.13 --extra dev --extra server --extra framework-comparison \
-            --extra inference-cloud --group desktop-native --group verification-faiss --group verification-tensor \
+            --extra inference-cloud --group desktop-native --group verification-faiss --group verification-tensor --group verification-colbert \
             --extra memory-bm25 --extra security-signing --extra sandbox-wasm --extra dashboard
           uv pip install --python .venv/bin/python --no-deps --require-hashes \
             -r scripts/ci/verification-torch.txt -r scripts/ci/verification-minilm.txt
           .venv/bin/python -c 'import torch; assert torch.version.cuda is None, "Expected a CPU-only torch wheel"'
-          bash scripts/ci/with-minilm.sh bash scripts/ci/with-ollama-embeddings.sh \
+          bash scripts/ci/with-colbert.sh bash scripts/ci/with-minilm.sh \
+            bash scripts/ci/with-ollama-embeddings.sh \
             .venv/bin/python scripts/ci/run_pytest_json.py \
             --output /tmp/pytest-report.json -- \
             tests/ -m "not live and not cloud and not hub" -rs

@@ -329,6 +329,9 @@ desktop-native = [
 # Unlike the published memory-faiss extra, this does not install a model or torch.
 verification-faiss = ["faiss-cpu>=1.7", "numpy>=1.24"]
 
+# ColBERT tokenizers for the CPU verification lane; torch stays an overlay.
+verification-colbert = ["colbert-ai>=0.2"]
+
 # Locked supporting packages for CI's separately hash-pinned CPU torch wheel.
 # Do not resolve the PyPI torch distribution (and its CUDA stack) in this lane.
 verification-tensor = [
