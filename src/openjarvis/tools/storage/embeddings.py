@@ -113,6 +113,11 @@ class OllamaEmbedder(Embedder):
                 f"Ollama returned no embeddings for model {self._model!r}. "
                 f"Response keys: {list(data.keys())}"
             )
+        if len(embeddings) != len(texts):
+            raise RuntimeError(
+                f"Ollama returned {len(embeddings)} embedding(s) for "
+                f"{len(texts)} inputs to model {self._model!r}"
+            )
         return embeddings
 
     def embed(self, texts: list[str]) -> Any:
