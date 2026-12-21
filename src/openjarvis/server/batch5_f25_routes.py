@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -88,6 +89,32 @@ def _enforce_rate_limit(repo: FeatureFlagRepository, tenant_id: str) -> None:
         )
 
 
+def _persist_eval(
+    repo: FeatureFlagRepository,
+    tenant_id: str,
+    idem: str,
+    payload: FeatureFlagEvalCreateRequest,
+) -> tuple[dict[str, Any], bool]:
+    try:
+        return repo.create(
+            tenant_id=tenant_id,
+            idempotency_key=idem,
+            payload=payload,
+        )
+    except Batch01ConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+    except Batch01ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "VALIDATION_ERROR", "message": str(exc)},
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+
+
 def _build_subrouter(prefix: str) -> APIRouter:
     sub = APIRouter(prefix=prefix, tags=["batch5-f25-feature-flags"])
 
@@ -129,24 +156,7 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 },
                 headers={"Cache-Control": "no-store"},
             )
-        try:
-            record, created = repo.create(
-                tenant_id=principal.tenant_id,
-                idempotency_key=idem,
-                payload=payload,
-            )
-        except Batch01ConflictError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "IDEMPOTENCY_CONFLICT", "message": str(exc)},
-                headers={"Cache-Control": "no-store"},
-            ) from exc
-        except Batch01ValidationError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail={"code": "VALIDATION_ERROR", "message": str(exc)},
-                headers={"Cache-Control": "no-store"},
-            ) from exc
+        record, created = _persist_eval(repo, principal.tenant_id, idem, payload)
 
         response.status_code = 201 if created else 200
         envelope = build_cloudevent(
@@ -163,19 +173,17 @@ def _build_subrouter(prefix: str) -> APIRouter:
         return {"created": created, "item": record, "event": envelope}
 
     @sub.post("/stream")
-    async def stream_flags(
+    def stream_flags(
         payload: FeatureFlagEvalCreateRequest,
         request: Request,
     ) -> StreamingResponse:
         principal = _authenticate(request, required_role="writer")
         repo = _repo(request)
         _enforce_rate_limit(repo, principal.tenant_id)
-        idem = request.headers.get("Idempotency-Key", "").strip() or "stream-auto"
-        record, _ = repo.create(
-            tenant_id=principal.tenant_id,
-            idempotency_key=idem,
-            payload=payload,
-        )
+        idem = request.headers.get("Idempotency-Key", "").strip()
+        if not idem:
+            idem = f"stream:{uuid.uuid4().hex}"
+        record, _ = _persist_eval(repo, principal.tenant_id, idem, payload)
 
         async def _events() -> AsyncIterator[str]:
             yield f"event: started\ndata: {json.dumps({'feature': 'R38-F25'})}\n\n"

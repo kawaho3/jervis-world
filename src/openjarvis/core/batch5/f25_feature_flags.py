@@ -174,6 +174,7 @@ class FeatureFlagRepository:
         payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT * FROM jervis_world_experiment_assignments_f25 "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
@@ -230,7 +231,11 @@ class FeatureFlagRepository:
                     "assigned",
                     1,
                     canonical_json(
-                        {"variants": payload.variants, "metadata": payload.metadata}
+                        {
+                            "variants": payload.variants,
+                            "metadata": payload.metadata,
+                            "force_variant": payload.force_variant,
+                        }
                     ),
                     payload_hash,
                     audit_checksum,
@@ -278,6 +283,7 @@ class FeatureFlagRepository:
                 f"Allowed: {sorted(allowed_statuses)}."
             )
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM jervis_world_experiment_assignments_f25 WHERE id = ?",
                 (item_id,),
@@ -292,6 +298,9 @@ class FeatureFlagRepository:
                     f"actual {row['version']}."
                 )
 
+            new_status = payload.status or row["status"]
+            if row["status"] == "archived":
+                raise Batch01ValidationError("Archived assignments cannot be changed.")
             new_rollout = (
                 payload.rollout_pct
                 if payload.rollout_pct is not None
@@ -299,14 +308,34 @@ class FeatureFlagRepository:
             )
             stored_payload = json.loads(row["payload_json"])
             variants = stored_payload.get("variants", ["control", "treatment"])
-            bucket_val, assigned_variant, eval_ms = evaluate_sticky_bucket(
-                tenant_id=tenant_id,
-                flag_key=row["flag_key"],
-                subject_key=row["subject_key"],
-                rollout_pct=new_rollout,
-                variants=variants,
-            )
-            new_status = payload.status or row["status"]
+            if new_status == "archived":
+                if payload.rollout_pct is not None:
+                    raise Batch01ValidationError("Archiving cannot adjust rollout.")
+                bucket_val = float(row["bucket_value"])
+                assigned_variant = row["assigned_variant"]
+                eval_ms = float(row["eval_latency_ms"])
+            else:
+                force_variant = stored_payload.get("force_variant")
+                if new_status in {"rolled_back", "promoted"}:
+                    target = 0.0 if new_status == "rolled_back" else 100.0
+                    if (
+                        payload.rollout_pct is not None
+                        and payload.rollout_pct != target
+                    ):
+                        raise Batch01ValidationError(
+                            f"{new_status} requires rollout_pct={target:g}."
+                        )
+                    new_rollout = target
+                    # Lifecycle actions take priority over a subject override.
+                    force_variant = None
+                bucket_val, assigned_variant, eval_ms = evaluate_sticky_bucket(
+                    tenant_id=tenant_id,
+                    flag_key=row["flag_key"],
+                    subject_key=row["subject_key"],
+                    rollout_pct=new_rollout,
+                    variants=variants,
+                    force_variant=force_variant,
+                )
             new_version = int(row["version"]) + 1
             new_checksum = hashlib.sha256(
                 f"{item_id}:{tenant_id}:{new_version}:{assigned_variant}".encode(
@@ -317,13 +346,14 @@ class FeatureFlagRepository:
             conn.execute(
                 "UPDATE jervis_world_experiment_assignments_f25 "
                 "SET rollout_pct = ?, bucket_value = ?, assigned_variant = ?, "
-                "eval_latency_ms = ?, status = ?, version = ?, "
+                "eval_latency_ms = ?, sla_met = ?, status = ?, version = ?, "
                 "audit_checksum = ?, updated_at = ? WHERE id = ? AND version = ?",
                 (
                     new_rollout,
                     bucket_val,
                     assigned_variant,
                     eval_ms,
+                    int(eval_ms < MAX_EVAL_LATENCY_MS),
                     new_status,
                     new_version,
                     new_checksum,
@@ -341,6 +371,7 @@ class FeatureFlagRepository:
 
     def delete(self, *, item_id: str, tenant_id: str) -> bool | None:
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT tenant_id FROM jervis_world_experiment_assignments_f25 "
                 "WHERE id = ?",
