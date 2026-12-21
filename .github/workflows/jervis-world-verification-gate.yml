@@ -97,7 +97,8 @@ jobs:
       - name: Run pytest with canonical JSON report
         run: |
           set -euo pipefail
-          uv run python scripts/ci/run_pytest_json.py \
+          uv run --locked --extra dev --extra server --extra framework-comparison --extra inference-cloud \
+            python scripts/ci/run_pytest_json.py \
             --output /tmp/pytest-report.json
 
       - name: Validate JSON test report
