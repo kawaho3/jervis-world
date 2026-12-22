@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  listRecentKnowledgeImports,
   prepareImport,
   saveReviewedImport,
   searchImportedKnowledge,
@@ -7,6 +8,7 @@ import {
   type ImportFormat,
   type ImportSession,
   type ImportTemplate,
+  type RecentKnowledgeImport,
 } from '../lib/import-wizard-api';
 
 const SOURCE_LIMIT = 256_000;
@@ -33,6 +35,8 @@ export function ImportWizard({ token }: { token: string }) {
   const [session, setSession] = useState<ImportSession | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [recent, setRecent] = useState<RecentKnowledgeImport[] | null>(null);
+  const [selected, setSelected] = useState<RecentKnowledgeImport | null>(null);
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<ImportedKnowledgeHit[] | null>(null);
   const pending = useRef<AbortController | null>(null);
@@ -42,6 +46,8 @@ export function ImportWizard({ token }: { token: string }) {
   function resetReview() {
     key.current = '';
     setSession(null);
+    setSelected(null);
+    setRecent(null);
     setQuery('');
     setHits(null);
     setError('');
@@ -87,15 +93,34 @@ export function ImportWizard({ token }: { token: string }) {
     }
   }
 
+  async function loadRecent() {
+    if (!token.trim() || pending.current || busy) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    setError('');
+    setRecent(null);
+    try {
+      const rows = await listRecentKnowledgeImports(token, controller.signal);
+      if (!controller.signal.aborted) setRecent(rows);
+    } catch (e) {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load recent imports.');
+    } finally {
+      pending.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
   async function searchKnowledge() {
-    if (!session || !query.trim() || pending.current || busy) return;
+    const target = session ?? (selected && { ...selected, onboarding_step: 'IMPORTED' as const });
+    if (!target || !query.trim() || pending.current || busy) return;
     const controller = new AbortController();
     pending.current = controller;
     setBusy(true);
     setError('');
     setHits(null);
     try {
-      const result = await searchImportedKnowledge(token, session, query, controller.signal);
+      const result = await searchImportedKnowledge(token, target, query, controller.signal);
       if (!controller.signal.aborted) setHits(result);
     } catch (e) {
       if (!controller.signal.aborted) setError(e instanceof Error ? e.message : 'Search failed.');
@@ -112,7 +137,27 @@ export function ImportWizard({ token }: { token: string }) {
         Paste text or choose a file, then review the parsed rows before saving the session.
       </p>
       {!token.trim() && <p className="text-sm text-amber-200">Enter a platform API token above.</p>}
-      {!session && (
+      {!session && !selected && token.trim() && (
+        <section aria-label="Recent knowledge imports" className="space-y-2">
+          <button type="button" className={controls} disabled={busy} onClick={() => void loadRecent()}>
+            Load recent knowledge imports
+          </button>
+          {recent?.length === 0 && <p role="status">No saved knowledge imports yet.</p>}
+          {recent && recent.length > 0 && (
+            <ul className="space-y-2">
+              {recent.map((entry) => (
+                <li key={entry.id}>
+                  <button type="button" className={controls} disabled={busy}
+                    onClick={() => { resetReview(); setSelected(entry); }}>
+                    Open import from {new Date(entry.updated_at * 1000).toLocaleString()} ({entry.indexed_knowledge_count} records)
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+      {!session && !selected && (
         <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void run(false); }}>
           <fieldset disabled={busy} className="space-y-3">
             <label className="flex flex-col gap-1">Template
@@ -153,11 +198,11 @@ export function ImportWizard({ token }: { token: string }) {
           </div>
         </div>
       )}
-      {session?.onboarding_step === 'IMPORTED' && (
+      {(session?.onboarding_step === 'IMPORTED' || selected) && (
         <div className="space-y-3">
-          {session.indexed_knowledge_count ? (
+          {(session?.indexed_knowledge_count || selected?.indexed_knowledge_count) ? (
             <>
-              <p role="status">Saved {session.indexed_knowledge_count} searchable knowledge records.</p>
+              <p role="status">Saved {session?.indexed_knowledge_count ?? selected?.indexed_knowledge_count} searchable knowledge records.</p>
               <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); void searchKnowledge(); }}>
                 <label className="flex flex-col gap-1">Search imported knowledge
                   <input className={controls} value={query} maxLength={240} required
@@ -174,7 +219,7 @@ export function ImportWizard({ token }: { token: string }) {
                 </ul>
               )}
             </>
-          ) : <p role="status">Saved {session.imported_count} reviewed records. No workspace assets were installed.</p>}
+          ) : <p role="status">Saved {session?.imported_count} reviewed records. No workspace assets were installed.</p>}
           <button type="button" className={controls} disabled={busy} onClick={() => { resetReview(); setSource(''); }}>Start another import</button>
         </div>
       )}

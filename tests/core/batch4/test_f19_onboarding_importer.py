@@ -406,6 +406,8 @@ def test_approved_knowledge_is_searchable_only_by_its_tenant(tmp_path: Path) -> 
     item_path = f"{ROUTE_PREFIX}/{draft['id']}"
     search = f"{item_path}/knowledge"
     assert client.get(search, headers=owner, params={"q": "quince"}).status_code == 404
+    recent = f"{ROUTE_PREFIX}/recent-knowledge"
+    assert client.get(recent, headers=owner).json() == {"items": []}
     for version, step in enumerate(("VALIDATED", "PREVIEWED", "IMPORTED"), 1):
         result = client.put(
             item_path,
@@ -421,6 +423,18 @@ def test_approved_knowledge_is_searchable_only_by_its_tenant(tmp_path: Path) -> 
     assert (
         client.get(search, headers=outsider, params={"q": "quince"}).status_code == 403
     )
+    assert client.get(recent).status_code == 401
+    assert client.get(recent, headers=outsider).json() == {"items": []}
+    listed = client.get(recent, headers=owner)
+    assert listed.status_code == 200
+    assert listed.headers["cache-control"] == "no-store"
+    assert listed.json() == {
+        "items": [{
+            "id": draft["id"],
+            "indexed_knowledge_count": 1,
+            "updated_at": result.json()["item"]["updated_at"],
+        }]
+    }
     found = client.get(search, headers=owner, params={"q": "quince"})
     assert found.headers["cache-control"] == "no-store"
     assert found.json()["items"] == [
@@ -431,6 +445,7 @@ def test_approved_knowledge_is_searchable_only_by_its_tenant(tmp_path: Path) -> 
     )
     assert client.delete(item_path, headers=owner).status_code == 200
     assert client.get(search, headers=owner, params={"q": "quince"}).status_code == 404
+    assert client.get(recent, headers=owner).json() == {"items": []}
 
 
 def test_interrupted_indexing_stays_private_and_resumes_without_duplicates(

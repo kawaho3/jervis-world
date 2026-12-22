@@ -127,6 +127,14 @@ def _build_subrouter(prefix: str) -> APIRouter:
         items = repo.list_by_tenant(principal.tenant_id, limit=limit)
         return {"items": items, "count": len(items)}
 
+    @sub.get("/recent-knowledge")
+    def recent_knowledge(request: Request, response: Response) -> dict[str, Any]:
+        principal = _authenticate(request)
+        repo = _repo(request)
+        _enforce_rate_limit(repo, principal.tenant_id)
+        response.headers["Cache-Control"] = "no-store"
+        return {"items": repo.list_searchable_imports(principal.tenant_id)}
+
     @sub.post("", status_code=201)
     @sub.post("/execute", status_code=201)
     def create_item(

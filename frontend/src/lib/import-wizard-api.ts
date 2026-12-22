@@ -105,13 +105,41 @@ export async function saveReviewedImport(
   }
 }
 
+export interface RecentKnowledgeImport {
+  id: string;
+  indexed_knowledge_count: number;
+  updated_at: number;
+}
+
+export async function listRecentKnowledgeImports(
+  token: string, signal: AbortSignal,
+): Promise<RecentKnowledgeImport[]> {
+  const response = await fetch(`${ENDPOINT}/recent-knowledge`, {
+    headers: { Authorization: `Bearer ${token.trim()}` }, signal, cache: 'no-store',
+  });
+  if (!response.ok) throw new Error(`Could not load recent imports (HTTP ${response.status}).`);
+  const body = await response.json().catch(() => null);
+  if (!Array.isArray(body?.items) || body.items.length > 20 || body.items.some(
+    (item: unknown) => {
+      if (!item || typeof item !== 'object') return true;
+      const entry = item as Partial<RecentKnowledgeImport>;
+      return typeof entry.id !== 'string' || !entry.id ||
+        typeof entry.indexed_knowledge_count !== 'number' ||
+        !Number.isInteger(entry.indexed_knowledge_count) || entry.indexed_knowledge_count < 1 ||
+        typeof entry.updated_at !== 'number' || !Number.isFinite(entry.updated_at);
+    },
+  )) throw new Error('The server returned invalid recent imports.');
+  return body.items;
+}
+
 export interface ImportedKnowledgeHit {
   title: string;
   excerpt: string;
 }
 
 export async function searchImportedKnowledge(
-  token: string, item: ImportSession, query: string, signal: AbortSignal,
+  token: string, item: Pick<ImportSession, 'id' | 'onboarding_step' | 'indexed_knowledge_count'>,
+  query: string, signal: AbortSignal,
 ): Promise<ImportedKnowledgeHit[]> {
   if (item.onboarding_step !== 'IMPORTED' || !item.indexed_knowledge_count) {
     throw new Error('Save the reviewed knowledge before searching.');

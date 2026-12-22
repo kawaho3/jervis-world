@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  prepareImport, saveReviewedImport, searchImportedKnowledge, type ImportSession, type ImportSource,
+  listRecentKnowledgeImports, prepareImport, saveReviewedImport, searchImportedKnowledge, type ImportSession, type ImportSource,
 } from './import-wizard-api';
 
 const source: ImportSource = {
@@ -88,4 +88,24 @@ it('searches only an approved indexed knowledge session', async () => {
   await expect(searchImportedKnowledge('token', indexed, 'orchard & jam', signal)).resolves.toEqual(hits);
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(fetchMock.mock.calls[0][0]).toContain('/session-1/knowledge?q=orchard+%26+jam');
+});
+
+describe('recent knowledge imports', () => {
+  it('reads bounded metadata with tenant auth and without caching', async () => {
+    const entries = [{ id: 'saved', indexed_knowledge_count: 3, updated_at: 1_720_000_000 }];
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ items: entries }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(listRecentKnowledgeImports(' local-token ', signal)).resolves.toEqual(entries);
+    expect(fetchMock).toHaveBeenCalledWith('/api/v2/jervis_world/onboarding-importer/recent-knowledge', {
+      headers: { Authorization: 'Bearer local-token' }, signal, cache: 'no-store',
+    });
+  });
+
+  it('rejects invalid metadata and reports request failure', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ items: [{ id: 'draft', indexed_knowledge_count: 0 }] }))
+      .mockResolvedValueOnce(Response.json({}, { status: 403 })));
+    await expect(listRecentKnowledgeImports('test', signal)).rejects.toThrow('invalid recent imports');
+    await expect(listRecentKnowledgeImports('test', signal)).rejects.toThrow('HTTP 403');
+  });
 });

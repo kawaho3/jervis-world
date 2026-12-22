@@ -359,6 +359,27 @@ class OnboardingImporterRepository:
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def list_searchable_imports(
+        self, tenant_id: str,
+    ) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, updated_at,
+                       json_extract(payload_json, '$.indexed_knowledge_count')
+                           AS indexed_knowledge_count
+                FROM jervis_world_onboarding_progress_f19
+                WHERE tenant_id = ? AND onboarding_step = 'IMPORTED'
+                  AND status != 'archived'
+                  AND json_type(payload_json, '$.indexed_knowledge_count') = 'integer'
+                  AND json_extract(payload_json, '$.indexed_knowledge_count') > 0
+                ORDER BY updated_at DESC, id ASC
+                LIMIT 20
+                """,
+                (tenant_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def get_by_id(self, item_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
