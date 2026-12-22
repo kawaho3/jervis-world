@@ -9,6 +9,7 @@ from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
+from opentelemetry.trace import StatusCode
 
 from openjarvis.core.batch1._shared import (
     Batch01ConflictError,
@@ -30,6 +31,7 @@ from openjarvis.core.platform_auth import (
     SQLiteAuthRepository,
     resolve_platform_db_path,
 )
+from openjarvis.server._f19_tracing import importer_span
 
 ROUTE_PREFIX = "/api/v2/jervis_world/zero-friction-importer-interactive-templates"
 ALIAS_PREFIX = "/api/v2/jervis_world/onboarding-importer"
@@ -274,20 +276,23 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 headers={"Cache-Control": "no-store"},
             )
         repo = _repo(request)
-        search_mode = "indexed"
-        try:
-            rows = repo.knowledge.search(record["tenant_id"], item_id, q)
-        except KnowledgeIndexUnavailable:
-            _enforce_rate_limit(repo, record["tenant_id"])
+        with importer_span(request, "search") as span:
+            search_mode = "indexed"
             try:
-                rows = repo.knowledge.search_reviewed_snapshot(
-                    item_id, record["payload"]["records"], q,
-                )
-            except KnowledgeIndexUnavailable as exc:
-                raise _index_unavailable() from exc
-            search_mode = "reviewed_snapshot"
-        response.headers["Cache-Control"] = "no-store"
-        return {"items": rows, "search_mode": search_mode}
+                rows = repo.knowledge.search(record["tenant_id"], item_id, q)
+            except KnowledgeIndexUnavailable:
+                _enforce_rate_limit(repo, record["tenant_id"])
+                try:
+                    rows = repo.knowledge.search_reviewed_snapshot(
+                        item_id, record["payload"]["records"], q,
+                    )
+                except KnowledgeIndexUnavailable as exc:
+                    raise _index_unavailable() from exc
+                search_mode = "reviewed_snapshot"
+            span.set_attribute("importer.search.mode", search_mode)
+            span.set_attribute("importer.search.result_count", len(rows))
+            response.headers["Cache-Control"] = "no-store"
+            return {"items": rows, "search_mode": search_mode}
 
     @sub.put("/items/{item_id}")
     @sub.put("/{item_id}")
@@ -298,11 +303,18 @@ def _build_subrouter(prefix: str) -> APIRouter:
     ) -> dict[str, Any]:
         principal = _authenticate(request, required_role="writer")
         try:
-            updated = _repo(request).update(
-                item_id=item_id,
-                tenant_id=principal.tenant_id,
-                payload=payload,
-            )
+            with importer_span(request, "transition") as span:
+                updated = _repo(request).update(
+                    item_id=item_id,
+                    tenant_id=principal.tenant_id,
+                    payload=payload,
+                )
+                if updated is not None:
+                    span.set_attribute(
+                        "importer.transition.state", updated["onboarding_step"],
+                    )
+                else:
+                    span.set_status(StatusCode.ERROR)
         except KnowledgeIndexUnavailable as exc:
             raise _index_unavailable() from exc
         except PermissionError as exc:

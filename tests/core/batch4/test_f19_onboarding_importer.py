@@ -539,3 +539,117 @@ def test_interrupted_indexing_stays_private_and_resumes_without_duplicates(
     assert client.put(url, headers=owner, json=request).status_code == 200
     result = client.get(f"{url}/knowledge", headers=owner, params={"q": "quince"})
     assert sorted(hit["title"] for hit in result.json()["items"]) == ["One", "Two"]
+
+
+def test_importer_exports_content_free_otlp_over_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+        ExportTraceServiceRequest,
+    )
+    from opentelemetry.proto.trace.v1.trace_pb2 import Status
+
+    from openjarvis.server._f19_tracing import configure_importer_tracing
+
+    records: list[tuple[str, bytes]] = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - standard handler hook
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            records.append((self.path, payload))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_on")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none")
+    client, owner, outsider = _build_client(tmp_path)
+    monkeypatch.delenv("OPENJARVIS_IMPORTER_OTLP_ENDPOINT", raising=False)
+    configure_importer_tracing(client.app)
+    assert not hasattr(client.app.state, "f19_tracer")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as collector:
+        worker = Thread(target=collector.serve_forever, daemon=True)
+        worker.start()
+        monkeypatch.setenv(
+            "OPENJARVIS_IMPORTER_OTLP_ENDPOINT",
+            f"http://127.0.0.1:{collector.server_port}/v1/traces",
+        )
+        configure_importer_tracing(client.app)
+        try:
+            with client:
+                draft = client.post(
+                    ROUTE_PREFIX,
+                    headers={**owner, "Idempotency-Key": "trace-test"},
+                    json={
+                        "template_id": "knowledge-base",
+                        "source_format": "markdown",
+                        "source_text": (
+                            "# Private title\n\ntraceprivatefruit is our crop."
+                        ),
+                    },
+                )
+                assert draft.status_code == 201
+                item_id = draft.json()["item"]["id"]
+                item = f"{ROUTE_PREFIX}/{item_id}"
+                steps = ("VALIDATED", "PREVIEWED", "IMPORTED")
+                for version, step in enumerate(steps, 1):
+                    moved = client.put(
+                        item,
+                        headers=owner,
+                        json={"expected_version": version, "onboarding_step": step},
+                    )
+                    assert moved.status_code == 200
+                stale = client.put(
+                    item,
+                    headers=owner,
+                    json={"expected_version": 1, "onboarding_step": "IMPORTED"},
+                )
+                assert stale.status_code == 409
+                search = f"{item}/knowledge"
+                params = {"q": "traceprivatefruit"}
+                denied = client.get(search, headers=outsider, params=params)
+                indexed = client.get(search, headers=owner, params=params)
+                assert denied.status_code == 403
+                assert indexed.status_code == 200
+                partition, = tmp_path.glob(
+                    "f19_test.sqlite3.onboarding-knowledge/*.sqlite3",
+                )
+                partition.rename(partition.with_suffix(".offline"))
+                fallback = client.get(search, headers=owner, params=params)
+                assert fallback.status_code == 200
+                assert fallback.json()["search_mode"] == "reviewed_snapshot"
+        finally:
+            collector.shutdown()
+            worker.join(timeout=5)
+
+    assert records
+    spans = []
+    for path, blob in records:
+        assert path == "/v1/traces"
+        for sensitive in ("Private title", "traceprivatefruit", item_id, "tenant-a",
+                          owner["Authorization"], "trace-test"):
+            assert sensitive.encode() not in blob
+        packet = ExportTraceServiceRequest.FromString(blob)
+        spans.extend(
+            span for resource in packet.resource_spans
+            for scope in resource.scope_spans for span in scope.spans
+        )
+    assert all(not span.events for span in spans)
+    statuses = [
+        span.status.code for span in spans if span.name == "importer.transition"
+    ]
+    assert len(statuses) == 4
+    assert statuses.count(Status.STATUS_CODE_ERROR) == 1
+    assert [
+        attr.value.string_value for span in spans if span.name == "importer.search"
+        for attr in span.attributes if attr.key == "importer.search.mode"
+    ] == ["indexed", "reviewed_snapshot"]
