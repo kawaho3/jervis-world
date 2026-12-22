@@ -443,9 +443,41 @@ def test_approved_knowledge_is_searchable_only_by_its_tenant(tmp_path: Path) -> 
     assert (
         client.get(search, headers=owner, params={"q": "missing"}).json()["items"] == []
     )
+    partition, = tmp_path.glob("f19_test.sqlite3.onboarding-knowledge/*.sqlite3")
+    missing = partition.with_suffix(".offline")
+    partition.rename(missing)
+    recovered = client.get(search, headers=owner, params={"q": "quince"})
+    assert recovered.status_code == 200
+    assert recovered.headers["cache-control"] == "no-store"
+    assert recovered.json() == {
+        "items": found.json()["items"], "search_mode": "reviewed_snapshot",
+    }
+    assert found.json()["search_mode"] == "indexed"
+    assert not partition.exists()
+    assert client.get(
+        search, headers=outsider, params={"q": "quince"},
+    ).status_code == 403
+    assert client.get(
+        search, headers=owner, params={"q": "unmatched"},
+    ).json() == {"items": [], "search_mode": "reviewed_snapshot"}
+    missing.rename(partition)
     assert client.delete(item_path, headers=owner).status_code == 200
     assert client.get(search, headers=owner, params={"q": "quince"}).status_code == 404
     assert client.get(recent, headers=owner).json() == {"items": []}
+
+
+def test_search_fallback_is_bounded() -> None:
+    from openjarvis.core.batch4._f19_knowledge import (
+        ImportKnowledgeIndex,
+        KnowledgeIndexUnavailable,
+    )
+
+    index = ImportKnowledgeIndex("unused-platform.sqlite3")
+    with pytest.raises(KnowledgeIndexUnavailable):
+        index.search_reviewed_snapshot(
+            "import", [{"title": "Large", "content": "x" * 300_000}], "large",
+        )
+
 
 
 def test_interrupted_indexing_stays_private_and_resumes_without_duplicates(

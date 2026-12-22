@@ -80,13 +80,18 @@ describe('onboarding import protocol', () => {
 
 it('searches only an approved indexed knowledge session', async () => {
   const hits = [{ title: 'Welcome', excerpt: 'Read this.' }];
-  const fetchMock = vi.fn().mockResolvedValue(Response.json({ items: hits }));
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(Response.json({ items: hits, search_mode: 'indexed' }))
+    .mockResolvedValueOnce(Response.json({ items: hits, search_mode: 'reviewed_snapshot' }));
   vi.stubGlobal('fetch', fetchMock);
   await expect(searchImportedKnowledge('token', item('PREVIEWED', 3), 'guide', signal))
     .rejects.toThrow('Save the reviewed knowledge');
   const indexed = { ...item('IMPORTED', 4), indexed_knowledge_count: 1 };
-  await expect(searchImportedKnowledge('token', indexed, 'orchard & jam', signal)).resolves.toEqual(hits);
-  expect(fetchMock).toHaveBeenCalledTimes(1);
+  await expect(searchImportedKnowledge('token', indexed, 'orchard & jam', signal))
+    .resolves.toEqual({ hits, mode: 'indexed' });
+  await expect(searchImportedKnowledge('token', indexed, 'orchard & jam', signal))
+    .resolves.toEqual({ hits, mode: 'reviewed_snapshot' });
+  expect(fetchMock).toHaveBeenCalledTimes(2);
   expect(fetchMock.mock.calls[0][0]).toContain('/session-1/knowledge?q=orchard+%26+jam');
 });
 

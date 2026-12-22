@@ -4,7 +4,7 @@ import {
   prepareImport,
   saveReviewedImport,
   searchImportedKnowledge,
-  type ImportedKnowledgeHit,
+  type ImportedKnowledgeSearch,
   type ImportFormat,
   type ImportSession,
   type ImportTemplate,
@@ -38,7 +38,7 @@ export function ImportWizard({ token }: { token: string }) {
   const [recent, setRecent] = useState<RecentKnowledgeImport[] | null>(null);
   const [selected, setSelected] = useState<RecentKnowledgeImport | null>(null);
   const [query, setQuery] = useState('');
-  const [hits, setHits] = useState<ImportedKnowledgeHit[] | null>(null);
+  const [results, setResults] = useState<ImportedKnowledgeSearch | null>(null);
   const pending = useRef<AbortController | null>(null);
   const key = useRef('');
   useEffect(() => () => pending.current?.abort(), []);
@@ -49,7 +49,7 @@ export function ImportWizard({ token }: { token: string }) {
     setSelected(null);
     setRecent(null);
     setQuery('');
-    setHits(null);
+    setResults(null);
     setError('');
   }
 
@@ -118,10 +118,10 @@ export function ImportWizard({ token }: { token: string }) {
     pending.current = controller;
     setBusy(true);
     setError('');
-    setHits(null);
+    setResults(null);
     try {
       const result = await searchImportedKnowledge(token, target, query, controller.signal);
-      if (!controller.signal.aborted) setHits(result);
+      if (!controller.signal.aborted) setResults(result);
     } catch (e) {
       if (!controller.signal.aborted) setError(e instanceof Error ? e.message : 'Search failed.');
     } finally {
@@ -206,14 +206,17 @@ export function ImportWizard({ token }: { token: string }) {
               <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); void searchKnowledge(); }}>
                 <label className="flex flex-col gap-1">Search imported knowledge
                   <input className={controls} value={query} maxLength={240} required
-                    onChange={(e) => { setQuery(e.target.value); setHits(null); }} />
+                    onChange={(e) => { setQuery(e.target.value); setResults(null); }} />
                 </label>
                 <button className={button} type="submit" disabled={busy || !query.trim()}>Search</button>
               </form>
-              {hits?.length === 0 && <p role="status">No matching records.</p>}
-              {hits && hits.length > 0 && (
+              {results?.mode === 'reviewed_snapshot' && (
+                <p role="status">The search index is unavailable. Showing results from this reviewed import.</p>
+              )}
+              {results?.hits.length === 0 && <p role="status">No matching records.</p>}
+              {results && results.hits.length > 0 && (
                 <ul aria-label="Knowledge results" className="space-y-2">
-                  {hits.map((hit, index) => <li key={index}>
+                  {results.hits.map((hit, index) => <li key={index}>
                     <strong>{hit.title}</strong><p className="whitespace-pre-wrap">{hit.excerpt}</p>
                   </li>)}
                 </ul>

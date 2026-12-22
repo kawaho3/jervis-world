@@ -263,18 +263,31 @@ def _build_subrouter(prefix: str) -> APIRouter:
         q: str = Query(min_length=1, max_length=240),
     ) -> dict[str, Any]:
         record = get_item(item_id, request)["item"]
-        if not record["indexed_knowledge_count"]:
+        if (
+            record["onboarding_step"] != "IMPORTED"
+            or record["status"] == "archived"
+            or not record["indexed_knowledge_count"]
+        ):
             raise HTTPException(
                 status_code=404,
                 detail={"code": "NOT_INDEXED", "message": "No approved knowledge."},
                 headers={"Cache-Control": "no-store"},
             )
+        repo = _repo(request)
+        search_mode = "indexed"
         try:
-            rows = _repo(request).knowledge.search(record["tenant_id"], item_id, q)
-        except KnowledgeIndexUnavailable as exc:
-            raise _index_unavailable() from exc
+            rows = repo.knowledge.search(record["tenant_id"], item_id, q)
+        except KnowledgeIndexUnavailable:
+            _enforce_rate_limit(repo, record["tenant_id"])
+            try:
+                rows = repo.knowledge.search_reviewed_snapshot(
+                    item_id, record["payload"]["records"], q,
+                )
+            except KnowledgeIndexUnavailable as exc:
+                raise _index_unavailable() from exc
+            search_mode = "reviewed_snapshot"
         response.headers["Cache-Control"] = "no-store"
-        return {"items": rows}
+        return {"items": rows, "search_mode": search_mode}
 
     @sub.put("/items/{item_id}")
     @sub.put("/{item_id}")

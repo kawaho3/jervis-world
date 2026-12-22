@@ -137,10 +137,15 @@ export interface ImportedKnowledgeHit {
   excerpt: string;
 }
 
+export interface ImportedKnowledgeSearch {
+  hits: ImportedKnowledgeHit[];
+  mode: 'indexed' | 'reviewed_snapshot';
+}
+
 export async function searchImportedKnowledge(
   token: string, item: Pick<ImportSession, 'id' | 'onboarding_step' | 'indexed_knowledge_count'>,
   query: string, signal: AbortSignal,
-): Promise<ImportedKnowledgeHit[]> {
+): Promise<ImportedKnowledgeSearch> {
   if (item.onboarding_step !== 'IMPORTED' || !item.indexed_knowledge_count) {
     throw new Error('Save the reviewed knowledge before searching.');
   }
@@ -157,5 +162,8 @@ export async function searchImportedKnowledge(
     (hit: unknown) => !hit || typeof hit !== 'object' || !('title' in hit) ||
       typeof hit.title !== 'string' || !('excerpt' in hit) || typeof hit.excerpt !== 'string',
   )) throw new Error('The server returned invalid knowledge results.');
-  return body.items;
+  if (!['indexed', 'reviewed_snapshot'].includes(body.search_mode)) {
+    throw new Error('The server returned an invalid knowledge search mode.');
+  }
+  return { hits: body.items, mode: body.search_mode };
 }
