@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,19 +15,21 @@ load_file = safetensors_torch.load_file
 save_file = safetensors_torch.save_file
 
 
-def _load_converter():
+def _load_converter(monkeypatch):
     path = Path(__file__).parents[2] / "scripts" / "pearl" / "model_converter.py"
     spec = importlib.util.spec_from_file_location("pearl_model_converter", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     return module
 
 
 def test_converter_quantizes_linear_weights_and_writes_pearl_config(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    converter = _load_converter()
+    converter = _load_converter(monkeypatch)
     src = tmp_path / "src"
     out = tmp_path / "out"
     src.mkdir()
@@ -85,8 +88,9 @@ def test_converter_quantizes_linear_weights_and_writes_pearl_config(
 
 def test_converter_adds_gemma4_preprocessor_compat_file(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    converter = _load_converter()
+    converter = _load_converter(monkeypatch)
     src = tmp_path / "src"
     out = tmp_path / "out"
     src.mkdir()

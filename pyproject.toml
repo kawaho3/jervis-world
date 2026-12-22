@@ -325,3 +325,23 @@ dev = [
 desktop-native = [
     "openjarvis-rust",
 ]
+# Exercise the native FAISS index in offline CI with deterministic test vectors.
+# Unlike the published memory-faiss extra, this does not install a model or torch.
+verification-faiss = ["faiss-cpu>=1.7", "numpy>=1.24"]
+
+# ColBERT tokenizers for the CPU verification lane; torch stays an overlay.
+verification-colbert = ["colbert-ai>=0.2"]
+
+# Locked supporting packages for CI's separately hash-pinned CPU torch wheel.
+# Do not resolve the PyPI torch distribution (and its CUDA stack) in this lane.
+verification-tensor = [
+    "filelock",
+    "fsspec>=0.8.5",
+    "jinja2",
+    "networkx>=2.5.1",
+    "safetensors",
+    "setuptools>=77.0.3",
+    "sympy>=1.13.3",
+    "transformers",
+    "typing-extensions>=4.10.0",
+]

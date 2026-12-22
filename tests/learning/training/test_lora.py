@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from openjarvis.learning.training import lora
 from openjarvis.learning.training.lora import HAS_TORCH, LoRATrainer, LoRATrainingConfig
 
 # ---------------------------------------------------------------------------
@@ -96,10 +97,9 @@ class TestLoRATrainingConfig:
 
 
 class TestLoRATrainerNoTorch:
-    def test_init_without_torch_raises(self) -> None:
+    def test_init_without_torch_raises(self, monkeypatch) -> None:
         """If HAS_TORCH is False, constructing LoRATrainer raises ImportError."""
-        if HAS_TORCH:
-            pytest.skip("torch is installed; cannot test missing-torch path")
+        monkeypatch.setattr(lora, "HAS_TORCH", False)
 
         cfg = LoRATrainingConfig()
         with pytest.raises(ImportError, match="torch"):
@@ -108,10 +108,22 @@ class TestLoRATrainerNoTorch:
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
 class TestLoRATrainerWithTorch:
-    def test_prepare_dataset_from_pairs(self) -> None:
-        """prepare_dataset converts SFT pairs to tokenized examples."""
-        cfg = LoRATrainingConfig()
-        trainer = LoRATrainer(cfg, model_name="Qwen/Qwen3-0.6B")
+    def test_prepare_dataset_from_pairs(self, tmp_path) -> None:
+        """Exercise actual tokenization without downloading a pretrained model."""
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import Whitespace
+        from transformers import PreTrainedTokenizerFast
+
+        core = Tokenizer(
+            WordLevel({"[UNK]": 0, "[PAD]": 1, "What": 2}, unk_token="[UNK]")
+        )
+        core.pre_tokenizer = Whitespace()
+        PreTrainedTokenizerFast(
+            tokenizer_object=core, unk_token="[UNK]", pad_token="[PAD]"
+        ).save_pretrained(str(tmp_path))
+        cfg = LoRATrainingConfig(max_seq_length=64)
+        trainer = LoRATrainer(cfg, model_name=str(tmp_path))
 
         pairs = [
             {
@@ -134,9 +146,11 @@ class TestLoRATrainerWithTorch:
 
         assert len(dataset) == 2
         for item in dataset:
-            assert "input_ids" in item
-            assert "attention_mask" in item
-            assert "text" in item
+            assert item["input_ids"].shape == (cfg.max_seq_length,)
+            assert item["attention_mask"].shape == (cfg.max_seq_length,)
+            assert item["attention_mask"].any()
+            assert not item["attention_mask"].all()
+            assert item["text"]
 
     def test_train_empty_pairs_returns_skipped(self) -> None:
         """train() with empty pairs returns skipped status."""

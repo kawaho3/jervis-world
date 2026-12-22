@@ -482,6 +482,21 @@ def create_app(
     app.include_router(upload_router)
     app.include_router(research_router)
     app.include_router(analytics_router)
+
+    # Batch 01 production routers (Part of #15: R38-F01..R38-F05)
+    import importlib
+
+    for _batch_idx in range(1, 17):
+        _start_f = (_batch_idx - 1) * 5 + 1
+        for _feat_idx in range(_start_f, _start_f + 5):
+            _mod_name = f"openjarvis.server.batch{_batch_idx}_f{_feat_idx:02d}_routes"
+            try:
+                _route_mod = importlib.import_module(_mod_name)
+            except ModuleNotFoundError:
+                continue
+            _router = getattr(_route_mod, "router", None)
+            if _router is not None:
+                app.include_router(_router)
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup

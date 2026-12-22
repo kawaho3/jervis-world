@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from openjarvis.core.registry import MemoryRegistry
@@ -40,13 +42,35 @@ def _make_backend(key, tmp_path):
             "openjarvis.tools.storage.faiss_backend",
             exc_type=ImportError,
         )
-        return mod.FAISSMemory(db_path=str(tmp_path / "faiss"))
+        import numpy as np
+
+        from openjarvis.tools.storage.embeddings import Embedder
+
+        class TokenEmbedder(Embedder):
+            """Supply local feature vectors while exercising the real FAISS index."""
+
+            def dim(self):
+                return 4
+
+            def embed(self, texts):
+                features = ("python", "content", "first", "second")
+                return np.array(
+                    [[text.lower().count(word) for word in features] for text in texts],
+                    dtype=np.float32,
+                ).reshape(len(texts), self.dim())
+
+        return mod.FAISSMemory(embedder=TokenEmbedder())
     elif key == "colbert":
         mod = pytest.importorskip(
             "openjarvis.tools.storage.colbert_backend",
             exc_type=ImportError,
         )
-        return mod.ColBERTMemory(db_path=str(tmp_path / "colbert"))
+        checkpoint = os.getenv("JERVIS_TEST_COLBERT_DIR")
+        return (
+            mod.ColBERTMemory(checkpoint=checkpoint)
+            if checkpoint
+            else mod.ColBERTMemory()
+        )
     elif key == "hybrid":
         mod = pytest.importorskip(
             "openjarvis.tools.storage.hybrid",
@@ -95,16 +119,13 @@ class TestStorageSuiteCore:
         assert len(results) <= 3
 
     def test_delete_document(self, backend_key, tmp_path):
-        if backend_key == "bm25":
-            pytest.skip("Rust BM25Memory PyO3 bindings do not expose delete()")
         backend = _make_backend(backend_key, tmp_path)
         doc_id = backend.store("content to delete")
         assert backend.delete(doc_id) is True
         assert backend.delete(doc_id) is False  # already deleted
+        assert backend.retrieve("content to delete") == []
 
     def test_clear_all(self, backend_key, tmp_path):
-        if backend_key == "bm25":
-            pytest.skip("Rust BM25Memory PyO3 bindings do not expose clear()")
         backend = _make_backend(backend_key, tmp_path)
         backend.store("first document")
         backend.store("second document")
@@ -171,16 +192,13 @@ class TestStorageSuiteOptional:
         assert "Python" in results[0].content
 
     def test_delete_document(self, backend_key, tmp_path):
-        if backend_key == "hybrid":
-            pytest.skip("HybridMemory sub-backend BM25 lacks delete()")
         backend = _make_backend(backend_key, tmp_path)
         doc_id = backend.store("content to delete")
         assert backend.delete(doc_id) is True
         assert backend.delete(doc_id) is False
+        assert backend.retrieve("content to delete") == []
 
     def test_clear_all(self, backend_key, tmp_path):
-        if backend_key == "hybrid":
-            pytest.skip("HybridMemory sub-backend BM25 lacks clear()")
         backend = _make_backend(backend_key, tmp_path)
         backend.store("first document")
         backend.store("second document")

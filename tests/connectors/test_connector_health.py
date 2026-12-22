@@ -6,7 +6,11 @@ status correctly, and has the required interface methods.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+
+from openjarvis.connectors.store import KnowledgeStore
 
 # All connectors that should be testable without credentials
 _LOCAL_CONNECTORS = [
@@ -119,57 +123,43 @@ def test_connector_has_metadata(
     assert cls.auth_type in ("oauth", "local", "bridge", "filesystem")
 
 
-def test_knowledge_store_has_data() -> None:
-    """Assert a populated default-path KnowledgeStore has chunks and sources.
-
-    Skips if the DB is missing or has no indexed rows (fresh install / empty store).
-    """
-    from openjarvis.connectors.store import KnowledgeStore
-    from openjarvis.core.config import DEFAULT_CONFIG_DIR
-
-    db_path = DEFAULT_CONFIG_DIR / "knowledge.db"
-    if not db_path.exists():
-        pytest.skip("No knowledge.db found")
-
-    store = KnowledgeStore(str(db_path))
-    try:
-        count = store.count()
-        if count == 0:
-            pytest.skip("KnowledgeStore exists but has no indexed data")
-
-        # Check sources exist
-        rows = store._conn.execute(
-            "SELECT DISTINCT source FROM knowledge_chunks"
-        ).fetchall()
-        sources = [r[0] for r in rows]
-        assert len(sources) > 0, "No sources in KnowledgeStore"
-    finally:
-        store.close()
+@pytest.fixture
+def indexed_store_path(tmp_path: Path) -> Path:
+    """Seed an isolated SQLite store through the public connector storage API."""
+    db_path = tmp_path / "knowledge.db"
+    with KnowledgeStore(db_path) as store:
+        assert store.count() == 0
+        assert store.distinct_sources() == []
+        store.store("oatmeal recipe", source="apple_notes", source_id="note-1")
+        store.store(
+            "oatmeal ingredients",
+            source="apple_notes",
+            source_id="note-1",
+            chunk_index=1,
+        )
+        store.store("oatmeal shopping list", source="notion", source_id="page-1")
+    return db_path
 
 
-def test_knowledge_store_sources_have_chunks() -> None:
-    """Each source row in a populated store has at least 1 chunk.
+def test_knowledge_store_retains_chunks_and_sources(indexed_store_path: Path) -> None:
+    """Counts and source discovery survive closing and reopening the store."""
+    with KnowledgeStore(indexed_store_path) as store:
+        assert store.count() == 3
+        assert store.distinct_sources() == ["apple_notes", "notion"]
 
-    Skips if the DB is missing or empty (same as test_knowledge_store_has_data).
-    """
-    from openjarvis.connectors.store import KnowledgeStore
-    from openjarvis.core.config import DEFAULT_CONFIG_DIR
 
-    db_path = DEFAULT_CONFIG_DIR / "knowledge.db"
-    if not db_path.exists():
-        pytest.skip("No knowledge.db found")
-
-    store = KnowledgeStore(str(db_path))
-    try:
-        if store.count() == 0:
-            pytest.skip("KnowledgeStore exists but has no indexed data")
-
-        rows = store._conn.execute(
-            "SELECT source, COUNT(*) as n FROM knowledge_chunks "
-            "GROUP BY source ORDER BY n DESC"
-        ).fetchall()
-
-        for source, count in rows:
-            assert count > 0, f"Source '{source}' has 0 chunks"
-    finally:
-        store.close()
+def test_knowledge_store_sources_have_searchable_chunks(
+    indexed_store_path: Path,
+) -> None:
+    """FTS finds both notes chunks without leaking matches from another source."""
+    with KnowledgeStore(indexed_store_path) as store:
+        notes = store.retrieve("oatmeal", source="apple_notes")
+        assert sorted((row.source, row.content) for row in notes) == [
+            ("apple_notes", "oatmeal ingredients"),
+            ("apple_notes", "oatmeal recipe"),
+        ]
+        pages = store.retrieve("oatmeal", source="notion")
+        assert [(row.source, row.content) for row in pages] == [
+            ("notion", "oatmeal shopping list"),
+        ]
+        assert store.retrieve("oatmeal", source="unindexed") == []

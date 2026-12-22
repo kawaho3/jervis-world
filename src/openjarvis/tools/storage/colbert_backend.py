@@ -12,25 +12,21 @@ Requires the ``colbert-ai`` and ``torch`` packages::
 from __future__ import annotations
 
 import uuid
+from importlib.util import find_spec
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import torch  # noqa: F401
-except ImportError as exc:
+# Discovery should not load PyTorch or run ColBERT package initializers.
+# Import both only when the selected backend actually needs them.
+if find_spec("torch") is None:
     raise ImportError(
         "PyTorch is required for the ColBERT memory backend. "
-        "Install it with:\n\n"
-        "    pip install torch\n"
-    ) from exc
-
-try:
-    from colbert.modeling.checkpoint import Checkpoint  # noqa: F401
-except ImportError as exc:
+        "Install it with: pip install torch"
+    )
+if find_spec("colbert") is None:
     raise ImportError(
         "The 'colbert-ai' package is required for the ColBERT "
-        "memory backend. Install it with:\n\n"
-        "    pip install colbert-ai\n"
-    ) from exc
+        "memory backend. Install it with: pip install colbert-ai"
+    )
 
 from openjarvis.core.events import EventType, get_event_bus
 from openjarvis.core.registry import MemoryRegistry
@@ -76,6 +72,17 @@ class ColBERTMemory(MemoryBackend):
         if self._checkpoint_loaded:
             return
 
+        from transformers import __version__ as transformers_version
+
+        if int(transformers_version.split(".", 1)[0]) >= 5:
+            from openjarvis.tools.storage._colbert_bert import BertColbertCheckpoint
+
+            self._checkpoint_obj = BertColbertCheckpoint(
+                self._checkpoint_name, device=self._device
+            )
+            self._checkpoint_loaded = True
+            return
+
         from colbert.infra import ColBERTConfig
         from colbert.modeling.checkpoint import (
             Checkpoint as _Checkpoint,
@@ -93,13 +100,18 @@ class ColBERTMemory(MemoryBackend):
 
     # -- encoding -----------------------------------------------------------
 
-    def _encode(self, text: str) -> Any:
+    def _encode(self, text: str, *, document: bool = False) -> Any:
         """Encode *text* to token-level embeddings.
 
         Returns a 2-D ``torch.Tensor`` of shape
         ``(num_tokens, embedding_dim)``.
         """
         self._load_checkpoint()
+        modern_encode = getattr(self._checkpoint_obj, "encode", None)
+        if modern_encode is not None:
+            return modern_encode(text, document=document)
+        if document:
+            return self._checkpoint_obj.docFromText([text], keep_dims=False)[0]
         embs = self._checkpoint_obj.queryFromText([text])
         # queryFromText returns (batch, tokens, dim) — squeeze batch
         return embs[0]
@@ -157,13 +169,14 @@ class ColBERTMemory(MemoryBackend):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Persist *content* and return a unique document id."""
+        embedding = self._encode(content, document=True)
         doc_id = uuid.uuid4().hex
         self._documents[doc_id] = (
             content,
             source,
             metadata or {},
         )
-        self._embeddings[doc_id] = self._encode(content)
+        self._embeddings[doc_id] = embedding
 
         bus = get_event_bus()
         bus.publish(

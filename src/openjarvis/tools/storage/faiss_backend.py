@@ -7,15 +7,8 @@ vectors.  Requires ``faiss-cpu`` (or ``faiss-gpu``) and ``numpy``.
 from __future__ import annotations
 
 import uuid
+from importlib.util import find_spec
 from typing import Any, Dict, List, Optional, Set, Tuple
-
-try:
-    import faiss
-except ImportError as _faiss_exc:
-    raise ImportError(
-        "faiss is required for FAISSMemory. Install it with: "
-        "pip install faiss-cpu  (or faiss-gpu)"
-    ) from _faiss_exc
 
 from openjarvis.core.events import EventType, get_event_bus
 from openjarvis.core.registry import MemoryRegistry
@@ -24,6 +17,16 @@ from openjarvis.tools.storage.embeddings import (
     Embedder,
     SentenceTransformerEmbedder,
 )
+
+_FAISS_REQUIRED = (
+    "faiss is required for FAISSMemory. Install it with: "
+    "pip install faiss-cpu  (or faiss-gpu)"
+)
+
+# Keep uninstalled backends out of discovery without loading native modules
+# (and NumPy) for commands that never construct this backend.
+if find_spec("faiss") is None:
+    raise ImportError(_FAISS_REQUIRED)
 
 
 @MemoryRegistry.register("faiss")
@@ -42,10 +45,15 @@ class FAISSMemory(MemoryBackend):
         *,
         embedder: Embedder | None = None,
     ) -> None:
+        try:
+            import faiss
+        except ImportError as exc:
+            raise ImportError(_FAISS_REQUIRED) from exc
         if embedder is None:
             embedder = SentenceTransformerEmbedder()
         self._embedder = embedder
-        self._index = faiss.IndexFlatIP(self._embedder.dim())
+        self._faiss = faiss
+        self._index = self._faiss.IndexFlatIP(self._embedder.dim())
         self._documents: Dict[str, Tuple[str, str, Dict[str, Any]]] = {}
         self._id_map: List[str] = []
         self._deleted: Set[str] = set()
@@ -66,7 +74,7 @@ class FAISSMemory(MemoryBackend):
         meta = metadata if metadata is not None else {}
 
         vec = self._embedder.embed([content])
-        faiss.normalize_L2(vec)
+        self._faiss.normalize_L2(vec)
         self._index.add(vec)
 
         self._documents[doc_id] = (content, source, meta)
@@ -104,7 +112,7 @@ class FAISSMemory(MemoryBackend):
             return []
 
         vec = self._embedder.embed([query])
-        faiss.normalize_L2(vec)
+        self._faiss.normalize_L2(vec)
 
         # Request more results to compensate for deleted docs
         k = min(

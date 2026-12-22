@@ -49,6 +49,10 @@ class SentenceTransformerEmbedder(Embedder):
 
     def embed(self, texts: list[str]) -> Any:
         """Return a numpy array of shape ``(len(texts), dim)``."""
+        if not texts:
+            import numpy as np
+
+            return np.empty((0, self._dim), dtype=np.float32)
         return self._model.encode(texts, convert_to_numpy=True)
 
     def dim(self) -> int:
@@ -112,6 +116,11 @@ class OllamaEmbedder(Embedder):
             raise RuntimeError(
                 f"Ollama returned no embeddings for model {self._model!r}. "
                 f"Response keys: {list(data.keys())}"
+            )
+        if len(embeddings) != len(texts):
+            raise RuntimeError(
+                f"Ollama returned {len(embeddings)} embedding(s) for "
+                f"{len(texts)} inputs to model {self._model!r}"
             )
         return embeddings
 
