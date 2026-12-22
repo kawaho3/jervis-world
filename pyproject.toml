@@ -95,16 +95,20 @@ memory-colbert = [
 memory-pdf = ["pdfplumber>=0.10"]
 memory-bm25 = ["rank-bm25>=0.2.2"]
 server = [
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2",
     "fastapi>=0.110",
     "uvicorn>=0.30",
     "pydantic>=2.0",
     "python-multipart>=0.0.9",
+    "pyyaml>=6",
 ]
 desktop = [
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2",
     "fastapi>=0.110",
     "uvicorn>=0.30",
     "pydantic>=2.0",
     "python-multipart>=0.0.9",
+    "pyyaml>=6",
     "faster-whisper>=1.0",
     # faster-whisper 1.2.1 passes metadata_errors to av.open(), which PyAV 19 removed (#1077).
     "av>=11,<19",

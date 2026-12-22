@@ -252,6 +252,10 @@ def create_app(
         version="0.1.0",
     )
 
+    from openjarvis.server._f19_tracing import configure_importer_tracing
+
+    configure_importer_tracing(app)
+
     from fastapi.middleware.cors import CORSMiddleware
 
     # Allow deployments to pin the exact browser origins via
