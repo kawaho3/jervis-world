@@ -25,6 +25,7 @@ from openjarvis.core.batch1._shared import (
     SlidingWindowCircuitBreaker,
     canonical_json,
 )
+from openjarvis.core.batch4._f19_source import MAX_SOURCE_CHARS, parse_source
 
 EVENT_TYPE_F19 = "com.kestrel.r38.zero_friction_importer_interactive_templates.v1"
 
@@ -67,6 +68,7 @@ class OnboardingCreateRequest(BaseModel):
         pattern="^(INIT|VALIDATED|PREVIEWED|IMPORTED|FAILED)$",
     )
     records: list[dict[str, Any]] = Field(default_factory=list, max_length=1000)
+    source_text: str | None = Field(default=None, max_length=MAX_SOURCE_CHARS)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -238,11 +240,21 @@ class OnboardingImporterRepository:
                 f"Allowed: {sorted(TEMPLATE_SCHEMAS)}."
             )
 
-        payload_dict = payload.model_dump()
+        if payload.onboarding_step != "INIT":
+            raise Batch01ValidationError("A new import must begin at INIT.")
+        if payload.source_text is not None and "records" in payload.model_fields_set:
+            raise Batch01ValidationError("Send source_text or records, not both.")
+        payload_dict = payload.model_dump(exclude={"source_text"})
+        if payload.source_text is not None:
+            payload_dict["records"] = parse_source(
+                payload.source_text, payload.source_format
+            )
+        records = payload_dict["records"]
         payload_json = canonical_json(payload_dict)
         payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 """
                 SELECT * FROM jervis_world_onboarding_progress_f19
@@ -258,35 +270,15 @@ class OnboardingImporterRepository:
                 return self._row_to_dict(existing), False
 
             validation_errors = validate_template_records(
-                template_id=payload.template_id,
-                records=payload.records,
+                template_id=payload.template_id, records=records
             )
-            step = payload.onboarding_step
-            if step == "IMPORTED":
-                if not payload.records:
-                    raise Batch01ValidationError(
-                        "Cannot advance to IMPORTED with empty records."
-                    )
-                if validation_errors:
-                    raise Batch01ValidationError(
-                        f"Cannot import records with validation errors: "
-                        f"{'; '.join(validation_errors[:5])}"
-                    )
-
+            step = "INIT"
             progress_pct = STEP_PROGRESS[step]
-            imported_count = (
-                len(payload.records)
-                if step == "IMPORTED" and not validation_errors
-                else 0
-            )
+            imported_count = 0
             status = _derive_status(step)
             degraded = 1 if self.circuit_breaker.is_open(tenant_id) else 0
-            if step == "FAILED":
-                self._degraded_tenants.add(tenant_id)
-                self.circuit_breaker.record_failure(tenant_id)
-            else:
-                self._degraded_tenants.discard(tenant_id)
-                self.circuit_breaker.record_success(tenant_id)
+            self._degraded_tenants.discard(tenant_id)
+            self.circuit_breaker.record_success(tenant_id)
 
             record_id = f"f19_{uuid.uuid4().hex[:16]}"
             now = time.time()
@@ -378,6 +370,7 @@ class OnboardingImporterRepository:
             )
 
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM jervis_world_onboarding_progress_f19 WHERE id = ?",
                 (item_id,),
@@ -400,6 +393,13 @@ class OnboardingImporterRepository:
             current_step = row["onboarding_step"]
             next_step = payload.onboarding_step or current_step
 
+            if payload.records is not None and not (
+                current_step == "INIT"
+                or (current_step == "FAILED" and next_step == "INIT")
+            ):
+                raise Batch01ValidationError(
+                    "Validated or reviewed records cannot be replaced."
+                )
             if payload.onboarding_step is not None:
                 validate_step_transition(current_step, next_step)
 
@@ -407,14 +407,14 @@ class OnboardingImporterRepository:
                 template_id=row["template_id"],
                 records=next_records,
             )
-            if next_step == "IMPORTED":
+            if next_step in {"VALIDATED", "PREVIEWED", "IMPORTED"}:
                 if not next_records:
                     raise Batch01ValidationError(
-                        "Cannot advance to IMPORTED with empty records."
+                        f"Cannot advance to {next_step} with empty records."
                     )
                 if validation_errors:
                     raise Batch01ValidationError(
-                        f"Cannot import records with validation errors: "
+                        f"Cannot advance to {next_step} with validation errors: "
                         f"{'; '.join(validation_errors[:5])}"
                     )
 
@@ -424,7 +424,12 @@ class OnboardingImporterRepository:
                 if next_step == "IMPORTED" and not validation_errors
                 else int(row["imported_count"])
             )
-            new_status = payload.status or _derive_status(next_step)
+            derived_status = _derive_status(next_step)
+            if payload.status not in (None, "archived", derived_status):
+                raise Batch01ValidationError("Status must match the onboarding step.")
+            new_status = payload.status or (
+                "archived" if row["status"] == "archived" else derived_status
+            )
 
             current_payload["records"] = next_records
             current_payload["onboarding_step"] = next_step
@@ -448,7 +453,7 @@ class OnboardingImporterRepository:
                 UPDATE jervis_world_onboarding_progress_f19
                 SET onboarding_step = ?, imported_count = ?,
                     validation_errors_json = ?, progress_pct = ?, status = ?,
-                    version = ?, payload_json = ?, payload_hash = ?,
+                    version = ?, payload_json = ?,
                     audit_checksum = ?, updated_at = ?
                 WHERE id = ? AND version = ?
                 """,
@@ -460,7 +465,6 @@ class OnboardingImporterRepository:
                     new_status,
                     new_version,
                     new_json,
-                    new_hash,
                     new_checksum,
                     now,
                     item_id,

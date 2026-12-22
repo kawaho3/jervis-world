@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -247,3 +248,144 @@ def test_f19_optimistic_lock_cross_tenant_stream_and_delete(tmp_path: Path) -> N
     assert deleted.status_code == 200
     assert deleted.json() == {"deleted": True, "id": item_id}
     assert client.get(f"{ROUTE_PREFIX}/{item_id}", headers=headers_a).status_code == 404
+
+
+def test_raw_csv_preview_keeps_original_reviewed_rows(tmp_path: Path) -> None:
+    client, auth, _ = _build_client(tmp_path)
+    auth["Idempotency-Key"] = "raw-csv"
+    payload = {
+        "template_id": "knowledge-base",
+        "source_format": "csv",
+        "source_text": 'title,content\nGuide,"line one, line two"\n',
+    }
+    created = client.post(ROUTE_PREFIX, json=payload, headers=auth)
+    assert created.status_code == 201
+    item = created.json()["item"]
+    assert item["payload"]["records"] == [
+        {"title": "Guide", "content": "line one, line two"}
+    ]
+    assert "source_text" not in item["payload"]
+    url = f"{ROUTE_PREFIX}/{item['id']}"
+    for version, step in enumerate(("VALIDATED", "PREVIEWED"), 1):
+        assert (
+            client.put(
+                url,
+                headers=auth,
+                json={"expected_version": version, "onboarding_step": step},
+            ).status_code
+            == 200
+        )
+    assert (
+        client.put(
+            url,
+            headers=auth,
+            json={
+                "expected_version": 3,
+                "onboarding_step": "IMPORTED",
+                "records": [{"title": "Other", "content": "Not reviewed"}],
+            },
+        ).status_code
+        == 400
+    )
+    done = client.put(
+        url, headers=auth, json={"expected_version": 3, "onboarding_step": "IMPORTED"}
+    )
+    assert done.status_code == 200
+    assert done.json()["item"]["imported_count"] == 1
+    replay = client.post(ROUTE_PREFIX, json=payload, headers=auth)
+    assert replay.status_code == 200
+    assert replay.json()["item"]["id"] == item["id"]
+    assert replay.json()["item"]["status"] == "completed"
+
+
+def test_import_session_rejects_unvalidated_promotion(tmp_path: Path) -> None:
+    client, auth, _ = _build_client(tmp_path)
+    auth["Idempotency-Key"] = "no-shortcut"
+    draft = _sample_payload()
+    draft["records"] = [{}]
+    assert (
+        client.post(
+            ROUTE_PREFIX, json={**draft, "onboarding_step": "PREVIEWED"}, headers=auth
+        ).status_code
+        == 400
+    )
+    created = client.post(ROUTE_PREFIX, json=draft, headers=auth)
+    assert created.status_code == 201
+    item_id = created.json()["item"]["id"]
+    assert (
+        client.put(
+            f"{ROUTE_PREFIX}/{item_id}",
+            json={"expected_version": 1, "onboarding_step": "VALIDATED"},
+            headers=auth,
+        ).status_code
+        == 400
+    )
+
+
+@pytest.mark.parametrize(
+    ("fmt", "raw"),
+    [
+        ("json", '{"title":"Guide","content":"Read this"}'),
+        ("yaml", "- title: Guide\n  content: Read this"),
+        ("markdown", "# Guide\n\nRead this"),
+    ],
+)
+def test_raw_documents_normalize_to_same_record(
+    tmp_path: Path, fmt: str, raw: str
+) -> None:
+    client, auth, _ = _build_client(tmp_path)
+    auth["Idempotency-Key"] = f"raw-{fmt}"
+    response = client.post(
+        ROUTE_PREFIX,
+        headers=auth,
+        json={
+            "source_format": fmt,
+            "template_id": "knowledge-base",
+            "source_text": raw,
+        },
+    )
+    assert response.status_code == 201
+    assert response.json()["item"]["payload"]["records"] == [
+        {"title": "Guide", "content": "Read this"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fmt", "raw"),
+    [
+        ("csv", "title,content\nonly-one-cell"),
+        ("json", '{"title":"Guide","title":"Other","content":"Read this"}'),
+        ("yaml", "- &first {title: Guide, content: Read this}\n- *first"),
+        ("markdown", "# No body"),
+    ],
+)
+def test_malformed_raw_source_is_not_persisted(
+    tmp_path: Path, fmt: str, raw: str
+) -> None:
+    client, auth, _ = _build_client(tmp_path)
+    auth["Idempotency-Key"] = "raw-invalid"
+    bad = client.post(
+        ROUTE_PREFIX,
+        headers=auth,
+        json={
+            "source_format": fmt,
+            "template_id": "knowledge-base",
+            "source_text": raw,
+        },
+    )
+    assert bad.status_code == 400
+    assert bad.headers["cache-control"] == "no-store"
+    assert client.get(ROUTE_PREFIX, headers=auth).json()["items"] == []
+
+
+def test_keyless_stream_does_not_conflict_with_other_imports(tmp_path: Path) -> None:
+    client, auth, _ = _build_client(tmp_path)
+    url = f"{ROUTE_PREFIX}/stream"
+    payload = _sample_payload()
+    assert client.post(url, headers=auth, json=payload).status_code == 200
+    assert (
+        client.post(
+            url, headers=auth, json={**payload, "metadata": {"workspace": "second"}}
+        ).status_code
+        == 200
+    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -170,14 +171,17 @@ def _build_subrouter(prefix: str) -> APIRouter:
         return {"created": created, "item": record, "event": envelope}
 
     @sub.post("/stream")
-    async def stream_onboarding(
+    def stream_onboarding(
         payload: OnboardingCreateRequest,
         request: Request,
     ) -> StreamingResponse:
         principal = _authenticate(request, required_role="writer")
         repo = _repo(request)
         _enforce_rate_limit(repo, principal.tenant_id)
-        idem = request.headers.get("Idempotency-Key", "").strip() or "stream-auto"
+        idem = (
+            request.headers.get("Idempotency-Key", "").strip()
+            or f"stream:{uuid.uuid4().hex}"
+        )
         try:
             record, _ = repo.create(
                 tenant_id=principal.tenant_id,
