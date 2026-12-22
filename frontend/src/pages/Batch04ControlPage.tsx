@@ -368,7 +368,7 @@ function formatTimestamp(value?: string): string {
   return parsed.toLocaleString();
 }
 
-export function Batch04ControlPage() {
+export function Batch04ControlPage({ initialFeature = 'R38-F16' }: { initialFeature?: Batch04FeatureCode }) {
   const tokenInputId = useId();
   const searchInputId = useId();
   const statusFilterId = useId();
@@ -381,7 +381,9 @@ export function Batch04ControlPage() {
 
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [activeIndex, setActiveIndex] = useState(() =>
+    Math.max(0, FEATURES.findIndex((feature) => feature.code === initialFeature)),
+  );
   const [bearerToken, setBearerToken] = useState<string>(() => readStoredToken());
   const [showToken, setShowToken] = useState<boolean>(false);
 
