@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import {
   prepareImport,
   saveReviewedImport,
+  searchImportedKnowledge,
+  type ImportedKnowledgeHit,
   type ImportFormat,
   type ImportSession,
   type ImportTemplate,
@@ -31,6 +33,8 @@ export function ImportWizard({ token }: { token: string }) {
   const [session, setSession] = useState<ImportSession | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [query, setQuery] = useState('');
+  const [hits, setHits] = useState<ImportedKnowledgeHit[] | null>(null);
   const pending = useRef<AbortController | null>(null);
   const key = useRef('');
   useEffect(() => () => pending.current?.abort(), []);
@@ -38,6 +42,8 @@ export function ImportWizard({ token }: { token: string }) {
   function resetReview() {
     key.current = '';
     setSession(null);
+    setQuery('');
+    setHits(null);
     setError('');
   }
 
@@ -75,6 +81,24 @@ export function ImportWizard({ token }: { token: string }) {
       if (!controller.signal.aborted) setSession(result);
     } catch (e) {
       if (!controller.signal.aborted) setError(e instanceof Error ? e.message : 'Import failed.');
+    } finally {
+      pending.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  async function searchKnowledge() {
+    if (!session || !query.trim() || pending.current || busy) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    setError('');
+    setHits(null);
+    try {
+      const result = await searchImportedKnowledge(token, session, query, controller.signal);
+      if (!controller.signal.aborted) setHits(result);
+    } catch (e) {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : 'Search failed.');
     } finally {
       pending.current = null;
       if (!controller.signal.aborted) setBusy(false);
@@ -131,8 +155,27 @@ export function ImportWizard({ token }: { token: string }) {
       )}
       {session?.onboarding_step === 'IMPORTED' && (
         <div className="space-y-3">
-          <p role="status">Saved {session.imported_count} reviewed {session.imported_count === 1 ? 'record' : 'records'}. No workspace assets were installed.</p>
-          <button type="button" className={controls} onClick={() => { resetReview(); setSource(''); }}>Start another import</button>
+          {session.indexed_knowledge_count ? (
+            <>
+              <p role="status">Saved {session.indexed_knowledge_count} searchable knowledge records.</p>
+              <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); void searchKnowledge(); }}>
+                <label className="flex flex-col gap-1">Search imported knowledge
+                  <input className={controls} value={query} maxLength={240} required
+                    onChange={(e) => { setQuery(e.target.value); setHits(null); }} />
+                </label>
+                <button className={button} type="submit" disabled={busy || !query.trim()}>Search</button>
+              </form>
+              {hits?.length === 0 && <p role="status">No matching records.</p>}
+              {hits && hits.length > 0 && (
+                <ul aria-label="Knowledge results" className="space-y-2">
+                  {hits.map((hit, index) => <li key={index}>
+                    <strong>{hit.title}</strong><p className="whitespace-pre-wrap">{hit.excerpt}</p>
+                  </li>)}
+                </ul>
+              )}
+            </>
+          ) : <p role="status">Saved {session.imported_count} reviewed records. No workspace assets were installed.</p>}
+          <button type="button" className={controls} disabled={busy} onClick={() => { resetReview(); setSource(''); }}>Start another import</button>
         </div>
       )}
       {busy && <p role="status">Working on import…</p>}

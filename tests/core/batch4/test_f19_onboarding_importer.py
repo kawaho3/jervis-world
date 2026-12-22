@@ -389,3 +389,106 @@ def test_keyless_stream_does_not_conflict_with_other_imports(tmp_path: Path) -> 
         ).status_code
         == 200
     )
+
+
+def test_approved_knowledge_is_searchable_only_by_its_tenant(tmp_path: Path) -> None:
+    client, owner, outsider = _build_client(tmp_path)
+    owner["Idempotency-Key"] = "knowledge-doc"
+    draft = client.post(
+        ROUTE_PREFIX,
+        headers=owner,
+        json={
+            "template_id": "knowledge-base",
+            "source_format": "markdown",
+            "source_text": "# Orchard guide\n\nQuince trees bloom in spring.",
+        },
+    ).json()["item"]
+    item_path = f"{ROUTE_PREFIX}/{draft['id']}"
+    search = f"{item_path}/knowledge"
+    assert client.get(search, headers=owner, params={"q": "quince"}).status_code == 404
+    for version, step in enumerate(("VALIDATED", "PREVIEWED", "IMPORTED"), 1):
+        result = client.put(
+            item_path,
+            headers=owner,
+            json={"expected_version": version, "onboarding_step": step},
+        )
+        assert result.status_code == 200
+    assert result.json()["item"]["indexed_knowledge_count"] == 1
+
+    # The real FTS index and auth database survive a new app/repository instance.
+    client, owner, outsider = _build_client(tmp_path)
+    assert client.get(search, params={"q": "quince"}).status_code == 401
+    assert (
+        client.get(search, headers=outsider, params={"q": "quince"}).status_code == 403
+    )
+    found = client.get(search, headers=owner, params={"q": "quince"})
+    assert found.headers["cache-control"] == "no-store"
+    assert found.json()["items"] == [
+        {"title": "Orchard guide", "excerpt": "Quince trees bloom in spring."}
+    ]
+    assert (
+        client.get(search, headers=owner, params={"q": "missing"}).json()["items"] == []
+    )
+    assert client.delete(item_path, headers=owner).status_code == 200
+    assert client.get(search, headers=owner, params={"q": "quince"}).status_code == 404
+
+
+def test_interrupted_indexing_stays_private_and_resumes_without_duplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from openjarvis.connectors.store import KnowledgeStore
+
+    client, owner, _ = _build_client(tmp_path)
+    owner["Idempotency-Key"] = "retry-index"
+    response = client.post(
+        ROUTE_PREFIX,
+        headers=owner,
+        json={
+            "template_id": "knowledge-base",
+            "source_format": "json",
+            "records": [
+                {"title": "One", "content": "Quince is in season."},
+                {"title": "Two", "content": "Quince makes a good jam."},
+            ],
+        },
+    )
+    assert response.status_code == 201
+    url = f"{ROUTE_PREFIX}/{response.json()['item']['id']}"
+    for version, step in enumerate(("VALIDATED", "PREVIEWED"), 1):
+        assert (
+            client.put(
+                url,
+                headers=owner,
+                json={"expected_version": version, "onboarding_step": step},
+            ).status_code
+            == 200
+        )
+
+    real_store = KnowledgeStore.store
+
+    def fail_second(self, *args, **kwargs):
+        if kwargs["title"] == "Two":
+            raise sqlite3.OperationalError("test interruption")
+        return real_store(self, *args, **kwargs)
+
+    request = {"expected_version": 3, "onboarding_step": "IMPORTED"}
+    with monkeypatch.context() as patch:
+        patch.setattr(KnowledgeStore, "store", fail_second)
+        failed = client.put(url, headers=owner, json=request)
+    assert failed.status_code == 503
+    assert failed.json()["detail"]["code"] == "KNOWLEDGE_INDEX_UNAVAILABLE"
+    assert (
+        client.get(url, headers=owner).json()["item"]["onboarding_step"] == "PREVIEWED"
+    )
+    assert (
+        client.get(
+            f"{url}/knowledge", headers=owner, params={"q": "quince"}
+        ).status_code
+        == 404
+    )
+
+    assert client.put(url, headers=owner, json=request).status_code == 200
+    result = client.get(f"{url}/knowledge", headers=owner, params={"q": "quince"})
+    assert sorted(hit["title"] for hit in result.json()["items"]) == ["One", "Two"]

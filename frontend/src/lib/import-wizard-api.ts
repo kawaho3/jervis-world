@@ -13,6 +13,7 @@ export interface ImportSession {
   version: number;
   onboarding_step: ImportStep;
   imported_count: number;
+  indexed_knowledge_count?: number;
   validation_errors: string[];
   payload: { records: Record<string, unknown>[] };
 }
@@ -102,4 +103,31 @@ export async function saveReviewedImport(
     }
     throw error;
   }
+}
+
+export interface ImportedKnowledgeHit {
+  title: string;
+  excerpt: string;
+}
+
+export async function searchImportedKnowledge(
+  token: string, item: ImportSession, query: string, signal: AbortSignal,
+): Promise<ImportedKnowledgeHit[]> {
+  if (item.onboarding_step !== 'IMPORTED' || !item.indexed_knowledge_count) {
+    throw new Error('Save the reviewed knowledge before searching.');
+  }
+  const params = new URLSearchParams({ q: query.trim() });
+  const response = await fetch(`${ENDPOINT}/${encodeURIComponent(item.id)}/knowledge?${params}`, {
+    headers: { Authorization: `Bearer ${token.trim()}` }, signal, cache: 'no-store',
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(typeof body?.detail?.message === 'string'
+      ? body.detail.message : `Knowledge search failed (HTTP ${response.status}).`);
+  }
+  if (!Array.isArray(body?.items) || body.items.some(
+    (hit: unknown) => !hit || typeof hit !== 'object' || !('title' in hit) ||
+      typeof hit.title !== 'string' || !('excerpt' in hit) || typeof hit.excerpt !== 'string',
+  )) throw new Error('The server returned invalid knowledge results.');
+  return body.items;
 }

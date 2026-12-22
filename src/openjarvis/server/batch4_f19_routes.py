@@ -7,7 +7,7 @@ import os
 import uuid
 from typing import Any, AsyncIterator
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.batch1._shared import (
@@ -15,6 +15,7 @@ from openjarvis.core.batch1._shared import (
     Batch01ValidationError,
     build_cloudevent,
 )
+from openjarvis.core.batch4._f19_knowledge import KnowledgeIndexUnavailable
 from openjarvis.core.batch4.f19_onboarding_importer import (
     EVENT_TYPE_F19,
     TEMPLATE_SCHEMAS,
@@ -91,6 +92,17 @@ def _enforce_rate_limit(
             },
             headers={"Cache-Control": "no-store"},
         )
+
+
+def _index_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail={
+            "code": "KNOWLEDGE_INDEX_UNAVAILABLE",
+            "message": "Knowledge index unavailable. Retry this operation.",
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _build_subrouter(prefix: str) -> APIRouter:
@@ -235,6 +247,27 @@ def _build_subrouter(prefix: str) -> APIRouter:
             )
         return {"item": item}
 
+    @sub.get("/{item_id}/knowledge")
+    def search_knowledge(
+        item_id: str,
+        request: Request,
+        response: Response,
+        q: str = Query(min_length=1, max_length=240),
+    ) -> dict[str, Any]:
+        record = get_item(item_id, request)["item"]
+        if not record["indexed_knowledge_count"]:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "NOT_INDEXED", "message": "No approved knowledge."},
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            rows = _repo(request).knowledge.search(record["tenant_id"], item_id, q)
+        except KnowledgeIndexUnavailable as exc:
+            raise _index_unavailable() from exc
+        response.headers["Cache-Control"] = "no-store"
+        return {"items": rows}
+
     @sub.put("/items/{item_id}")
     @sub.put("/{item_id}")
     def update_item(
@@ -249,6 +282,8 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 tenant_id=principal.tenant_id,
                 payload=payload,
             )
+        except KnowledgeIndexUnavailable as exc:
+            raise _index_unavailable() from exc
         except PermissionError as exc:
             raise HTTPException(
                 status_code=403,
@@ -279,10 +314,13 @@ def _build_subrouter(prefix: str) -> APIRouter:
     @sub.delete("/{item_id}")
     def delete_item(item_id: str, request: Request) -> dict[str, Any]:
         principal = _authenticate(request, required_role="writer")
-        deleted = _repo(request).delete(
-            item_id=item_id,
-            tenant_id=principal.tenant_id,
-        )
+        try:
+            deleted = _repo(request).delete(
+                item_id=item_id,
+                tenant_id=principal.tenant_id,
+            )
+        except KnowledgeIndexUnavailable as exc:
+            raise _index_unavailable() from exc
         if deleted is None:
             raise HTTPException(
                 status_code=404,

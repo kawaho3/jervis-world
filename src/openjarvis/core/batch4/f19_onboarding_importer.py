@@ -25,6 +25,7 @@ from openjarvis.core.batch1._shared import (
     SlidingWindowCircuitBreaker,
     canonical_json,
 )
+from openjarvis.core.batch4._f19_knowledge import ImportKnowledgeIndex
 from openjarvis.core.batch4._f19_source import MAX_SOURCE_CHARS, parse_source
 
 EVENT_TYPE_F19 = "com.kestrel.r38.zero_friction_importer_interactive_templates.v1"
@@ -106,6 +107,14 @@ def validate_template_records(
                 errors.append(f"row {idx}: missing required field '{field}'")
                 continue
             value = record[field]
+            if template_id == "knowledge-base":
+                limit = 200 if field == "title" else MAX_SOURCE_CHARS
+                if not isinstance(value, str) or len(value) > limit:
+                    errors.append(
+                        f"row {idx}: '{field}' must be text "
+                        f"of at most {limit} characters"
+                    )
+                    continue
             if isinstance(value, str) and not value.strip():
                 errors.append(f"row {idx}: empty required field '{field}'")
             elif isinstance(value, (list, dict)) and len(value) == 0:
@@ -140,6 +149,7 @@ class OnboardingImporterRepository:
 
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
+        self.knowledge = ImportKnowledgeIndex(db_path)
         self._lock = threading.RLock()
         self._degraded_tenants: set[str] = set()
         self.circuit_breaker = SlidingWindowCircuitBreaker()
@@ -189,6 +199,7 @@ class OnboardingImporterRepository:
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        payload = json.loads(row["payload_json"])
         return {
             "id": row["id"],
             "tenant_id": row["tenant_id"],
@@ -201,7 +212,8 @@ class OnboardingImporterRepository:
             "progress_pct": row["progress_pct"],
             "status": row["status"],
             "version": row["version"],
-            "payload": json.loads(row["payload_json"]),
+            "payload": payload,
+            "indexed_knowledge_count": payload.get("indexed_knowledge_count", 0),
             "payload_hash": row["payload_hash"],
             "audit_checksum": row["audit_checksum"],
             "degraded_fallback_used": bool(row["degraded_fallback_used"]),
@@ -431,6 +443,14 @@ class OnboardingImporterRepository:
                 "archived" if row["status"] == "archived" else derived_status
             )
 
+            if (
+                current_step == "PREVIEWED"
+                and next_step == "IMPORTED"
+                and row["template_id"] == "knowledge-base"
+            ):
+                current_payload["indexed_knowledge_count"] = self.knowledge.install(
+                    tenant_id, item_id, next_records
+                )
             current_payload["records"] = next_records
             current_payload["onboarding_step"] = next_step
             if payload.metadata is not None:
@@ -480,6 +500,7 @@ class OnboardingImporterRepository:
 
     def delete(self, *, item_id: str, tenant_id: str) -> bool | None:
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT tenant_id FROM jervis_world_onboarding_progress_f19 "
                 "WHERE id = ?",
@@ -489,6 +510,7 @@ class OnboardingImporterRepository:
                 return None
             if row["tenant_id"] != tenant_id:
                 return False
+            self.knowledge.delete(tenant_id, item_id)
             conn.execute(
                 "DELETE FROM jervis_world_onboarding_progress_f19 WHERE id = ?",
                 (item_id,),
