@@ -30,6 +30,8 @@ import {
   X,
 } from 'lucide-react';
 
+import { ImportWizard } from '../components/ImportWizard';
+
 type Batch04FeatureCode = 'R38-F16' | 'R38-F17' | 'R38-F18' | 'R38-F19' | 'R38-F20';
 
 type RecordStatus = 'active' | 'draft' | 'paused' | 'archived';
@@ -405,6 +407,7 @@ export function Batch04ControlPage() {
   const [draft, setDraft] = useState<FormDraft>(() => createDefaultDraft(FEATURES[0]));
   const [customIdempotencyKey, setCustomIdempotencyKey] = useState<string>('');
 
+  const [tokenRevision, setTokenRevision] = useState(0);
   const activeFeature = FEATURES[activeIndex] ?? FEATURES[0];
 
   const buildHeaders = useCallback(
@@ -427,6 +430,7 @@ export function Batch04ControlPage() {
 
   const handleTokenChange = useCallback((nextToken: string) => {
     setBearerToken(nextToken);
+    setTokenRevision(value => value + 1);
     writeStoredToken(nextToken);
   }, []);
 
@@ -579,7 +583,7 @@ export function Batch04ControlPage() {
     setDraft(createDefaultDraft(activeFeature));
     setCustomIdempotencyKey('');
     void checkHealth(activeFeature);
-    void fetchRecords(activeFeature);
+    if (activeFeature.code !== 'R38-F19') void fetchRecords(activeFeature);
   }, [activeFeature, checkHealth, fetchRecords]);
 
   const handleTabKeyDown = useCallback(
@@ -893,6 +897,9 @@ export function Batch04ControlPage() {
           aria-labelledby={`tab-${activeFeature.code}`}
           className="space-y-5"
         >
+          {activeFeature.code === 'R38-F19' ? (
+            <ImportWizard key={tokenRevision} token={bearerToken} />
+          ) : <>
           <div className="flex flex-col gap-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5 md:flex-row md:items-center md:justify-between">
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2.5">
@@ -1421,6 +1428,7 @@ export function Batch04ControlPage() {
               </form>
             </div>
           </div>
+          </>}
         </section>
       </div>
     </div>
