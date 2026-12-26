@@ -483,20 +483,9 @@ def create_app(
     app.include_router(research_router)
     app.include_router(analytics_router)
 
-    # Batch 01 production routers (Part of #15: R38-F01..R38-F05)
-    import importlib
+    from openjarvis.server.platform_routes import install_platform
 
-    for _batch_idx in range(1, 17):
-        _start_f = (_batch_idx - 1) * 5 + 1
-        for _feat_idx in range(_start_f, _start_f + 5):
-            _mod_name = f"openjarvis.server.batch{_batch_idx}_f{_feat_idx:02d}_routes"
-            try:
-                _route_mod = importlib.import_module(_mod_name)
-            except ModuleNotFoundError:
-                continue
-            _router = getattr(_route_mod, "router", None)
-            if _router is not None:
-                app.include_router(_router)
+    install_platform(app)
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup
@@ -519,12 +508,9 @@ def create_app(
 
     # API key authentication middleware
     if api_key:
-        try:
-            from openjarvis.server.auth_middleware import AuthMiddleware
+        from openjarvis.server.auth_middleware import AuthMiddleware
 
-            app.add_middleware(AuthMiddleware, api_key=api_key)
-        except Exception as exc:
-            logger.debug("Auth middleware init skipped: %s", exc)
+        app.add_middleware(AuthMiddleware, api_key=api_key)
 
     # Register CORS last so it is the outermost middleware. In addition to
     # handling preflights, this ensures browser clients can read 401 responses

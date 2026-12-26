@@ -1,3 +1,4 @@
+import { platformFetch } from '../lib/api';
 import {
   useCallback,
   useEffect,
@@ -747,7 +748,7 @@ export function Batch12ControlPage() {
     async (feature: FeatureDefinition) => {
       setHealth({ status: 'checking', detail: 'Checking endpoint health...' });
       try {
-        const response = await fetch(`${feature.endpoint}/health`, {
+        const response = await platformFetch(`${feature.endpoint}/health`, {
           method: 'GET',
           headers: buildHeaders(),
         });
@@ -805,7 +806,7 @@ export function Batch12ControlPage() {
       setIsLoadingList(true);
       setErrorState(null);
       try {
-        const response = await fetch(feature.endpoint, {
+        const response = await platformFetch(feature.endpoint, {
           method: 'GET',
           headers: buildHeaders(),
         });
@@ -838,7 +839,7 @@ export function Batch12ControlPage() {
       setErrorState(null);
       setStatusNotice(null);
       try {
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(recordId)}`,
           {
             method: 'GET',
@@ -975,7 +976,7 @@ export function Batch12ControlPage() {
               config: configPayload,
             };
 
-        const response = await fetch(url, {
+        const response = await platformFetch(url, {
           method,
           headers: buildHeaders({ includeJson: true, idempotencyKey }),
           body: JSON.stringify(body),
@@ -1020,7 +1021,7 @@ export function Batch12ControlPage() {
       setStatusNotice(null);
       try {
         const idempotencyKey = generateIdempotencyKey(activeFeature.code);
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(record.id)}`,
           {
             method: 'PATCH',
@@ -1061,7 +1062,7 @@ export function Batch12ControlPage() {
       setStatusNotice(null);
       try {
         const idempotencyKey = generateIdempotencyKey(activeFeature.code);
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(record.id)}`,
           {
             method: 'DELETE',

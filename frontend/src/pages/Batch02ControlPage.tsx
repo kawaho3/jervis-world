@@ -1,3 +1,4 @@
+import { platformFetch } from '../lib/api';
 import {
   useCallback,
   useEffect,
@@ -410,7 +411,7 @@ export function Batch02ControlPage() {
     async (feature: FeatureDefinition, requestId: number) => {
       setHealth({ status: 'checking', detail: 'Checking endpoint health…' });
       try {
-        const response = await fetch(`${feature.endpoint}/health`, {
+        const response = await platformFetch(`${feature.endpoint}/health`, {
           method: 'GET',
           headers: buildAuthHeaders(apiToken),
         });
@@ -470,7 +471,7 @@ export function Batch02ControlPage() {
       void fetchHealth(feature, requestId);
 
       try {
-        const response = await fetch(feature.endpoint, {
+        const response = await platformFetch(feature.endpoint, {
           method: 'GET',
           headers: buildAuthHeaders(apiToken),
         });
@@ -604,7 +605,7 @@ export function Batch02ControlPage() {
     try {
       if (editorMode === 'create') {
         const idempotencyKey = crypto.randomUUID();
-        const response = await fetch(activeFeature.endpoint, {
+        const response = await platformFetch(activeFeature.endpoint, {
           method: 'POST',
           headers: buildAuthHeaders(apiToken, {
             'Content-Type': 'application/json',
@@ -629,7 +630,7 @@ export function Batch02ControlPage() {
         );
         await loadRecords(activeFeature);
       } else if (editorMode === 'edit' && editingRecordId) {
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(editingRecordId)}`,
           {
             method: 'PUT',
@@ -675,7 +676,7 @@ export function Batch02ControlPage() {
     setSuccessMessage(null);
 
     try {
-      const response = await fetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
+      const response = await platformFetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
         method: 'DELETE',
         headers: buildAuthHeaders(apiToken),
       });
@@ -847,7 +848,7 @@ export function Batch02ControlPage() {
                 type={showToken ? 'text' : 'password'}
                 value={apiToken}
                 onChange={(event) => setApiToken(event.target.value)}
-                placeholder="Paste bearer token for Authorization header"
+                placeholder="Paste platform bearer token"
                 autoComplete="off"
                 spellCheck={false}
                 className="w-full rounded-lg px-3 py-1.5 pr-9 text-xs font-mono outline-none"

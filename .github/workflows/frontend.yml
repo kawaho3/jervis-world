@@ -8,7 +8,11 @@ on:
     paths:
       - 'frontend/**'
       - '.github/workflows/frontend.yml'
+      - 'scripts/ci/control_smoke.py'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: frontend-${{ github.ref }}
@@ -21,13 +25,16 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22.23.0'
           cache: 'npm'
@@ -59,3 +66,15 @@ jobs:
           # so a keyless CI build doesn't bake in a bogus anon key.
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+      - name: Verify built control pages in Chromium
+        run: |
+          set -euo pipefail
+          uv sync --project .. --locked --python 3.13 --extra browser
+          ../.venv/bin/python -m playwright install --with-deps chromium
+          node_modules/.bin/vite preview --host 127.0.0.1 --port 4173 --strictPort &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 10 --retry-delay 1 --retry-connrefused -fsS http://127.0.0.1:4173/ -o /dev/null
+          ../.venv/bin/python ../scripts/ci/control_smoke.py http://127.0.0.1:4173

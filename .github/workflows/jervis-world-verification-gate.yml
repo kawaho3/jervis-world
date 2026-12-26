@@ -113,6 +113,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: [policy]
     timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: platform_contract
+          POSTGRES_USER: platform
+          POSTGRES_PASSWORD: local_ci_only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U platform -d platform_contract"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     permissions:
       contents: read
     steps:
@@ -138,6 +150,15 @@ jobs:
 
       - name: Install Rust toolchain for native test dependencies
         run: rustup toolchain install 1.97.0 --profile minimal
+
+      - name: Verify platform transactions with PostgreSQL
+        env:
+          JW_TEST_DATABASE_URL: postgresql://platform:local_ci_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/platform_contract
+        run: |
+          set -euo pipefail
+          uv sync --locked --python 3.13 --extra dev --extra server
+          .venv/bin/python scripts/ci/run_pytest_json.py --output /tmp/pg-report.json -- tests/core/test_platform_store.py
+          node scripts/ci/verify-pr-evidence.mjs --test-report /tmp/pg-report.json
 
       - name: Run pytest with canonical JSON report
         env:
