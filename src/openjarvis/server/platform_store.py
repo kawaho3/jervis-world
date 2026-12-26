@@ -33,7 +33,6 @@ _MIGRATIONS = (
         ),
     ),
 )
-_MATCH = "tenant=:tenant AND feature=:feature AND kind=:kind AND item=:item"
 
 
 def _positive(*numbers: float) -> None:
@@ -162,7 +161,9 @@ class PlatformStore:
             )
             row = (
                 await conn.execute(
-                    text("SELECT payload,expires FROM jw_coordination WHERE " + _MATCH),
+                    text("""SELECT payload, expires FROM jw_coordination
+                    WHERE tenant=:tenant AND feature=:feature
+                      AND kind=:kind AND item=:item"""),
                     key,
                 )
             ).one()
@@ -170,20 +171,29 @@ class PlatformStore:
             state = json.loads(row.payload) if row.expires > now else {}
             yield conn, now, state
             if state:
+                # A replay must not extend the original retention deadline.
+                expires = (
+                    row.expires
+                    if kind == "request" and row.expires > now
+                    else now + ttl
+                )
                 await conn.execute(
-                    text(
-                        "UPDATE jw_coordination SET payload=:payload, "
-                        "expires=:expiry WHERE " + _MATCH
-                    ),
+                    text("""UPDATE jw_coordination
+                        SET payload=:payload, expires=:expiry
+                        WHERE tenant=:tenant AND feature=:feature
+                          AND kind=:kind AND item=:item"""),
                     {
                         **key,
                         "payload": json.dumps(state, allow_nan=False),
-                        "expiry": now + ttl,
+                        "expiry": expires,
                     },
                 )
             else:
                 await conn.execute(
-                    text("DELETE FROM jw_coordination WHERE " + _MATCH), key
+                    text("""DELETE FROM jw_coordination
+                        WHERE tenant=:tenant AND feature=:feature
+                          AND kind=:kind AND item=:item"""),
+                    key,
                 )
 
     async def once(
@@ -246,6 +256,8 @@ class PlatformStore:
         window: float = 30,
     ) -> bool:
         """Read the breaker or record a failure (True) or recovery (False)."""
+        if type(threshold) is not int:
+            raise ValueError("Threshold must be a positive integer")
         _positive(threshold, window)
         async with self._locked(tenant, feature, "circuit", "failures", window) as (
             _,

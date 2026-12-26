@@ -116,3 +116,30 @@ async def test_workers_share_limits_and_breaker(database):
 def test_reject_other_dialects():
     with pytest.raises(ValueError):
         PlatformStore("mysql://localhost/test")
+
+
+@pytest.mark.asyncio
+async def test_replay_preserves_original_expiry(database):
+    store = PlatformStore(database)
+    tenant = uuid.uuid4().hex
+
+    async def create(conn):
+        return {"status": "committed"}
+
+    async def deadline():
+        async with store.transaction() as conn:
+            return await conn.scalar(
+                text("SELECT expires FROM jw_coordination WHERE tenant=:t"),
+                {"t": tenant},
+            )
+
+    try:
+        await store.migrate()
+        await store.once(tenant, "f2", "r", {}, create, ttl=60)
+        first = await deadline()
+        await store.once(tenant, "f2", "r", {}, create, ttl=600)
+        assert first is not None and first == await deadline()
+        with pytest.raises(ValueError, match="integer"):
+            await store.circuit_open(tenant, "f2", threshold=1.5)
+    finally:
+        await store.close()

@@ -318,7 +318,6 @@ def create_app(
     # AuthMiddleware never sees WS upgrade requests). Empty = auth disabled.
     app.state.api_key = api_key
 
-    @app.on_event("shutdown")
     async def _shutdown_managed_runtime() -> None:
         # Quiesce every producer before touching the shared MCP pool. Route
         # workers are registered under this lock, so none can slip in after
@@ -458,21 +457,23 @@ def create_app(
     except Exception as _exc:
         logger.debug("Analytics init skipped: %s", _exc)
 
-    @app.on_event("shutdown")
-    async def _shutdown_analytics() -> None:
-        stop_analytics(app)
+    async def shutdown_services() -> None:
+        # Release the other services even when one shutdown step fails.
+        try:
+            await _shutdown_managed_runtime()
+        finally:
+            try:
+                stop_analytics(app)
+            finally:
+                service = app.state.memory_service
+                if service is not None:
+                    try:
+                        service.stop()
+                    except Exception:
+                        logger.exception("Memory service shutdown failed")
 
-    # Stop the background memory service cleanly when the server shuts down.
-    if memory_service is not None:
-
-        @app.on_event("shutdown")
-        async def _shutdown_memory_service() -> None:
-            svc = getattr(app.state, "memory_service", None)
-            if svc is not None:
-                try:
-                    svc.stop()
-                except Exception:
-                    pass
+    # Preserve FastAPI’s default lifespan so plugin shutdown handlers also run.
+    app.router.add_event_handler("shutdown", shutdown_services)
 
     app.include_router(router)
     app.include_router(dashboard_router)
