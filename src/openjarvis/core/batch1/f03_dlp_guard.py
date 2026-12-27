@@ -408,6 +408,16 @@ def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
+def _legacy_timestamp(value: str | float) -> str:
+    if isinstance(value, (int, float)):
+        return (
+            datetime.fromtimestamp(value, timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    return value
+
+
 class DLPGuardRepository:
     """Transactional repository for R38-F03 DLP inspection state."""
 
@@ -417,6 +427,106 @@ class DLPGuardRepository:
         self._lock = threading.RLock()
         with self._db.transaction("platform:schema") as conn:
             self._init_schema(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS jw_f03_upgrade "
+                "(revision INTEGER PRIMARY KEY);"
+            )
+            if (
+                conn.execute("SELECT 1 FROM jw_f03_upgrade WHERE revision=1").fetchone()
+                is None
+            ):
+                self._upgrade_storage(conn)
+                conn.execute("INSERT INTO jw_f03_upgrade (revision) VALUES (1)")
+
+    @staticmethod
+    def _upgrade_storage(conn: Transaction) -> None:
+        """Scrub existing rows once under the transactional schema barrier."""
+        if conn.postgres:
+            # The first published DDL stored epochs and 32-bit Lamport clocks.
+            # The embedded repository already used UTC strings.
+            for column in ("created_at", "updated_at"):
+                info = conn.execute(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema=current_schema() "
+                    "AND table_name=? AND column_name=?",
+                    (TABLE_NAME, column),
+                ).fetchone()
+                if info and info["data_type"] == "double precision":
+                    conn.execute(
+                        f"ALTER TABLE {TABLE_NAME} ALTER COLUMN {column} TYPE TEXT "
+                        f"USING to_char(to_timestamp({column}) AT TIME ZONE 'UTC', "
+                        '\'YYYY-MM-DD"T"HH24:MI:SS.US"Z"\')'
+                    )
+            for table in (TABLE_NAME, CLOCK_TABLE_NAME):
+                conn.execute(
+                    f"ALTER TABLE {table} ALTER COLUMN lamport_clock TYPE BIGINT"
+                )
+        conn.execute(
+            f"INSERT INTO {CLOCK_TABLE_NAME} (tenant_id, lamport_clock) "
+            f"SELECT tenant_id, MAX(lamport_clock) FROM {TABLE_NAME} "
+            "WHERE TRUE GROUP BY tenant_id "
+            "ON CONFLICT(tenant_id) DO UPDATE SET lamport_clock=excluded.lamport_clock "
+            f"WHERE {CLOCK_TABLE_NAME}.lamport_clock < excluded.lamport_clock"
+        )
+
+        cursor = None
+        while True:
+            rows = conn.execute(
+                f"SELECT * FROM {TABLE_NAME} "
+                + ("" if cursor is None else "WHERE id > ? ")
+                + "ORDER BY id LIMIT 100",
+                () if cursor is None else (cursor,),
+            ).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                cursor = row["id"]
+                safe = _row_to_dict(row)
+
+                created, updated = (
+                    _legacy_timestamp(row["created_at"]),
+                    _legacy_timestamp(row["updated_at"]),
+                )
+                if (
+                    safe["payload_json"] == row["payload_json"]
+                    and safe["redacted_text"] == row["redacted_text"]
+                    and created == row["created_at"]
+                    and updated == row["updated_at"]
+                ):
+                    continue
+                fields = dict(
+                    direction=row["direction"],
+                    policy_mode=safe["payload"].get("policy_mode", "strict"),
+                    verdict=row["verdict"],
+                    payload_hash=row["payload_hash"],
+                    findings=safe["findings"],
+                )
+                if (
+                    _compute_audit_checksum(
+                        redacted_text=row["redacted_text"], **fields
+                    )
+                    != row["audit_checksum"]
+                ):
+                    raise DLPGuardError(
+                        "Cannot upgrade an inconsistent inspection record"
+                    )
+                checksum = _compute_audit_checksum(
+                    redacted_text=safe["redacted_text"], **fields
+                )
+                conn.execute(
+                    f"UPDATE {TABLE_NAME} SET payload_json=?, redacted_text=?, "
+                    "audit_checksum=?, created_at=?, updated_at=? "
+                    "WHERE id=? AND tenant_id=?",
+                    (
+                        safe["payload_json"],
+                        safe["redacted_text"],
+                        checksum,
+                        created,
+                        updated,
+                        row["id"],
+                        row["tenant_id"],
+                    ),
+                )
 
     def _init_schema(self, conn: Transaction) -> None:
         conn.execute(

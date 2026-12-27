@@ -28,3 +28,6 @@ CREATE TABLE IF NOT EXISTS jervis_world_core_f03_lamport_clocks (
     tenant_id TEXT PRIMARY KEY,
     lamport_clock BIGINT NOT NULL
 );
+
+-- Only repository initialization records a completed data upgrade.
+CREATE TABLE IF NOT EXISTS jw_f03_upgrade (revision INTEGER PRIMARY KEY);
