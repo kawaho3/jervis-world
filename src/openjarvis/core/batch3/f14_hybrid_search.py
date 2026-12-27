@@ -23,7 +23,11 @@ from openjarvis.core.batch1._shared import (
     SlidingWindowCircuitBreaker,
     canonical_json,
 )
-from openjarvis.core.platform_auth import resolve_platform_db_path, sha256_hex
+from openjarvis.core.platform_auth import sha256_hex
+from openjarvis.core.platform_database import (
+    RepositoryDatabase,
+    database_for,
+)
 
 EVENT_TYPE_F14 = "com.kestrel.r38.r24_hybrid_lexical_vector_search_adapter.v1"
 ENTITY_F14 = "jervis_world_search_sync_checkpoints_f14"
@@ -94,6 +98,20 @@ class HybridSearchUpdateRequest(BaseModel):
     expected_version: int = Field(ge=1)
     status: Literal["SYNCED", "COMPLETED", "DEGRADED", "STALE"]
     corpus_name: Optional[str] = Field(default=None, min_length=1, max_length=128)
+
+
+def corpus_revision(tenant: str, request: HybridSearchCreateRequest) -> str:
+    """Cover content and vectors, independent of ingestion order or query."""
+    documents = sorted(request.documents, key=lambda item: item.doc_id)
+    return sha256_hex(
+        canonical_json(
+            [
+                tenant,
+                request.corpus_name,
+                [doc.model_dump(mode="json") for doc in documents],
+            ]
+        )
+    )
 
 
 def tokenize_terms(text: str) -> list[str]:
@@ -279,18 +297,11 @@ def _hydrate_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 class HybridSearchRepository:
-    """Thread-safe SQLite WAL repository for R38-F14 search sync checkpoints."""
+    """Transactional repository for R38-F14 search sync checkpoints."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
-        self._db_path = resolve_platform_db_path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: RepositoryDatabase | Path | str | None = None) -> None:
+        self._db = database_for(db_path)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            check_same_thread=False,
-            timeout=30.0,
-        )
-        self._conn.row_factory = sqlite3.Row
         self.breaker = SlidingWindowCircuitBreaker(
             failure_threshold=5,
             window_seconds=30.0,
@@ -300,10 +311,8 @@ class HybridSearchRepository:
             refill_per_second=2.0,
         )
         self._degraded_tenants: set[str] = set()
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.executescript(_SCHEMA_SQL)
-            self._conn.commit()
+        with self._db.transaction("platform:schema") as conn:
+            conn.executescript(_SCHEMA_SQL)
 
     def set_tenant_degraded(self, tenant_id: str, degraded: bool) -> None:
         with self._lock:
@@ -331,8 +340,8 @@ class HybridSearchRepository:
         payload_json = canonical_json(payload_dict)
         payload_hash = sha256_hex(payload_json)
 
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f14:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F14} "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
                 (tenant_id, idempotency_key),
@@ -346,10 +355,7 @@ class HybridSearchRepository:
 
             degraded = self.is_tenant_degraded(tenant_id)
             results, status = compute_hybrid_rrf(payload, degraded=degraded)
-            sorted_doc_ids = ",".join(sorted(doc.doc_id for doc in payload.documents))
-            checkpoint_cursor = sha256_hex(
-                f"{tenant_id}:{payload.corpus_name}:{sorted_doc_ids}"
-            )
+            checkpoint_cursor = corpus_revision(tenant_id, payload)
             results_json = canonical_json(results)
             result_count = len(results)
             top_doc_id = str(results[0]["doc_id"]) if results else ""
@@ -360,7 +366,7 @@ class HybridSearchRepository:
             checksum = sha256_hex(
                 f"{rec_id}:{tenant_id}:{checkpoint_cursor}:{payload_hash}:1"
             )
-            self._conn.execute(
+            conn.execute(
                 f"""
                 INSERT INTO {ENTITY_F14}
                     (id, tenant_id, idempotency_key, corpus_name, query_text,
@@ -392,24 +398,23 @@ class HybridSearchRepository:
                     now,
                 ),
             )
-            self._conn.commit()
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F14} WHERE id = ?",
                 (rec_id,),
             ).fetchone()
             return _hydrate_row(row), True
 
     def get_by_id(self, item_id: str) -> Optional[dict[str, Any]]:
-        with self._lock:
-            row = self._conn.execute(
+        with self._db.transaction() as conn:
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F14} WHERE id = ?",
                 (item_id,),
             ).fetchone()
             return _hydrate_row(row) if row is not None else None
 
     def list_by_tenant(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._db.transaction() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM {ENTITY_F14} WHERE tenant_id = ? "
                 "ORDER BY updated_at DESC LIMIT ?",
                 (tenant_id, limit),
@@ -423,8 +428,8 @@ class HybridSearchRepository:
         tenant_id: str,
         payload: HybridSearchUpdateRequest,
     ) -> Optional[dict[str, Any]]:
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f14:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F14} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -444,7 +449,7 @@ class HybridSearchRepository:
             checksum = sha256_hex(
                 f"{existing['audit_checksum']}:{payload.status}:{corpus_name}:{next_ver}"
             )
-            self._conn.execute(
+            conn.execute(
                 f"""
                 UPDATE {ENTITY_F14}
                 SET status = ?, corpus_name = ?, version = ?,
@@ -462,16 +467,15 @@ class HybridSearchRepository:
                     current_ver,
                 ),
             )
-            self._conn.commit()
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F14} WHERE id = ?",
                 (item_id,),
             ).fetchone()
             return _hydrate_row(row) if row is not None else None
 
     def delete(self, *, item_id: str, tenant_id: str) -> Optional[bool]:
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f14:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT tenant_id FROM {ENTITY_F14} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -479,9 +483,8 @@ class HybridSearchRepository:
                 return None
             if str(existing["tenant_id"]) != tenant_id:
                 return False
-            self._conn.execute(
+            conn.execute(
                 f"DELETE FROM {ENTITY_F14} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             )
-            self._conn.commit()
             return True

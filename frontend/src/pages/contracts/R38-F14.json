@@ -1,0 +1,15 @@
+{
+  "create": {
+    "query_text": "term",
+    "documents": [
+      {
+        "doc_id": "a",
+        "text": "term"
+      }
+    ]
+  },
+  "update": {
+    "status": "SYNCED"
+  },
+  "instructions": "Rank the supplied documents for this query. Each document needs a unique ID."
+}

@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.batch1._shared import (
@@ -27,6 +28,7 @@ from openjarvis.core.platform_auth import (
     SQLiteAuthRepository,
     resolve_platform_db_path,
 )
+from openjarvis.server.platform_routes import feature_repository
 
 ROUTE_PREFIX = "/api/v2/jervis_world/r24-hybrid-lexical-vector-search-adapter"
 ALIAS_PREFIX = "/api/v2/jervis_world/hybrid-search"
@@ -53,16 +55,7 @@ def _auth_guard(request: Request) -> PlatformAuthGuard:
 
 
 def _repo(request: Request) -> HybridSearchRepository:
-    repo = getattr(request.app.state, "batch3_f14_repo", None)
-    if repo is not None:
-        return repo
-    db_path = (
-        getattr(request.app.state, "platform_db_path", None)
-        or resolve_platform_db_path()
-    )
-    repo = HybridSearchRepository(db_path)
-    request.app.state.batch3_f14_repo = repo
-    return repo
+    return feature_repository(request, "batch3_f14_repo", HybridSearchRepository)
 
 
 def _authenticate(request: Request, required_role: str = "reader") -> AuthPrincipal:
@@ -104,7 +97,9 @@ def _build_subrouter(prefix: str) -> APIRouter:
 
     @sub.get("")
     @sub.get("/items")
-    def list_items(request: Request, limit: int = 50) -> dict[str, Any]:
+    def list_items(
+        request: Request, limit: int = Query(50, ge=1, le=200)
+    ) -> dict[str, Any]:
         principal = _authenticate(request, required_role="reader")
         items = _repo(request).list_by_tenant(principal.tenant_id, limit=limit)
         return {"items": items, "count": len(items)}
@@ -165,14 +160,17 @@ def _build_subrouter(prefix: str) -> APIRouter:
         return {"created": created, "item": record, "event": envelope}
 
     @sub.post("/stream")
-    async def stream_search(
+    def stream_search(
         payload: HybridSearchCreateRequest,
         request: Request,
     ) -> StreamingResponse:
         principal = _authenticate(request, required_role="writer")
         repo = _repo(request)
         _enforce_rate_limit(repo, principal.tenant_id)
-        idem = request.headers.get("Idempotency-Key", "").strip() or "stream-auto"
+        idem = (
+            request.headers.get("Idempotency-Key", "").strip()
+            or f"stream-{uuid4().hex}"
+        )
         try:
             record, _ = repo.create(
                 tenant_id=principal.tenant_id,
