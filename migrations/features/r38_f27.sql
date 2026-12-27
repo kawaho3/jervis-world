@@ -26,7 +26,7 @@ CREATE INDEX IF NOT EXISTS idx_f27_tenant_updated
     ON jervis_world_enterprise_scim_sync_f27 (tenant_id, updated_at);
 
 CREATE TABLE IF NOT EXISTS jervis_world_enterprise_audit_ledger_f27 (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    seq BIGINT NOT NULL PRIMARY KEY,
     tenant_id TEXT NOT NULL,
     sync_id TEXT NOT NULL,
     action TEXT NOT NULL,

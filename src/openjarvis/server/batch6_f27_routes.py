@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.batch1._shared import (
@@ -27,6 +28,7 @@ from openjarvis.core.platform_auth import (
     SQLiteAuthRepository,
     resolve_platform_db_path,
 )
+from openjarvis.server.platform_routes import feature_repository
 
 ROUTE_PREFIX = "/api/v2/jervis_world/sso-saml-oidc-scim-immutable-audit-log"
 ALIAS_PREFIX = "/api/v2/jervis_world/sso-scim"
@@ -51,16 +53,7 @@ def _auth_guard(request: Request) -> PlatformAuthGuard:
 
 
 def _repo(request: Request) -> SSOSCIMRepository:
-    repo = getattr(request.app.state, "batch6_f27_repo", None)
-    if repo is not None:
-        return repo
-    db_path = (
-        getattr(request.app.state, "platform_db_path", None)
-        or resolve_platform_db_path()
-    )
-    repo = SSOSCIMRepository(db_path)
-    request.app.state.batch6_f27_repo = repo
-    return repo
+    return feature_repository(request, "batch6_f27_repo", SSOSCIMRepository)
 
 
 def _authenticate(request: Request, required_role: str = "reader") -> AuthPrincipal:
@@ -100,15 +93,26 @@ def _build_subrouter(prefix: str) -> APIRouter:
             "degraded_tenants": len(repo._degraded_tenants),
         }
 
+    @sub.get("/audit-ledger/verify")
+    def verify_audit(request: Request) -> dict[str, bool]:
+        principal = _authenticate(request, required_role="admin")
+        if not _repo(request).verify_ledger(principal.tenant_id):
+            raise HTTPException(409, detail="Audit chain mismatch")
+        return {"verified": True}
+
     @sub.get("/audit-ledger")
-    def audit_ledger(request: Request, limit: int = 50) -> dict[str, Any]:
+    def audit_ledger(
+        request: Request, limit: int = Query(50, ge=1, le=200)
+    ) -> dict[str, Any]:
         principal = _authenticate(request, required_role="reader")
         entries = _repo(request).list_audit_ledger(principal.tenant_id, limit=limit)
         return {"entries": entries, "count": len(entries)}
 
     @sub.get("")
     @sub.get("/items")
-    def list_items(request: Request, limit: int = 50) -> dict[str, Any]:
+    def list_items(
+        request: Request, limit: int = Query(50, ge=1, le=200)
+    ) -> dict[str, Any]:
         principal = _authenticate(request, required_role="reader")
         repo = _repo(request)
         _enforce_rate_limit(repo, principal.tenant_id)
@@ -168,19 +172,31 @@ def _build_subrouter(prefix: str) -> APIRouter:
         return {"created": created, "item": record, "event": envelope}
 
     @sub.post("/stream")
-    async def stream_scim(
+    def stream_scim(
         payload: SCIMSyncCreateRequest,
         request: Request,
     ) -> StreamingResponse:
         principal = _authenticate(request, required_role="writer")
         repo = _repo(request)
         _enforce_rate_limit(repo, principal.tenant_id)
-        idem = request.headers.get("Idempotency-Key", "").strip() or "stream-auto"
-        record, _ = repo.create(
-            tenant_id=principal.tenant_id,
-            idempotency_key=idem,
-            payload=payload,
+        idem = (
+            request.headers.get("Idempotency-Key", "").strip()
+            or f"stream-{uuid4().hex}"
         )
+        try:
+            record, _ = repo.create(
+                tenant_id=principal.tenant_id,
+                idempotency_key=idem,
+                payload=payload,
+            )
+        except Batch01ConflictError as exc:
+            raise HTTPException(
+                409, detail=str(exc), headers={"Cache-Control": "no-store"}
+            ) from exc
+        except Batch01ValidationError as exc:
+            raise HTTPException(
+                400, detail=str(exc), headers={"Cache-Control": "no-store"}
+            ) from exc
 
         async def _events() -> AsyncIterator[str]:
             yield f"event: started\ndata: {json.dumps({'feature': 'R38-F27'})}\n\n"

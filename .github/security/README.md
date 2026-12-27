@@ -12,8 +12,7 @@ package sources, and partial advisory pages fail the check.
 
 Cargo Deny checks both Rust dependency graphs with the lockfiles unchanged. It
 rejects vulnerabilities, unsoundness, yanked releases, and unknown registry/Git
-sources. Existing upstream maintenance-only notices are listed as exact,
-expiring exceptions too; a new maintenance advisory is not automatically allowed.
+sources. Maintenance notices also require an explicit, time-limited exception.
 
 Semgrep rejects new static security findings relative to the trusted PR base
 or previous main commit. A manual workflow dispatch performs a full scan.
@@ -28,12 +27,13 @@ fail CI. A new advisory on an excepted package is still rejected. Remove an
 exception when its package is patched; do not renew it without reviewing the
 remaining risk.
 
-The runtime-related exceptions currently cover the Linux GTK3 GLib iterator
-issue, Setuptools build/legacy-installer paths constrained by upstream GPU
-packaging, and DiskCache. The Jervis World DSPy optimizer disables disk caching
-before use; its waiver is invalid if another package starts using DiskCache or
-the validated DSPy version changes. Five other entries are upstream
-maintenance-only notices. None is a blanket exception for future advisories.
+No exceptions are active. The four entries expiring on 2026-12-16 have
+been retired. Their removal makes the scanner report the underlying findings.
+The Python lock includes a Setuptools constraint from vLLM on Python 3.12+.
+For the desktop Zbus 5 stack, check the Tauri notification and single-instance
+plugins before changing credential storage. Verify candidate fixes against
+both lockfiles and repeat the native tests. Any temporary exception needs
+a new, scoped risk review.
 
 ## Repository merge enforcement
 
