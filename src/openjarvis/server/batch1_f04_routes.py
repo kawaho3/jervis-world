@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.batch1._shared import (
@@ -18,6 +18,7 @@ from openjarvis.core.batch1._shared import (
 from openjarvis.core.batch1.f04_token_budget import (
     EVENT_TYPE_F04,
     BudgetExceededError,
+    ReservationRequest,
     TokenBudgetCreateRequest,
     TokenBudgetRepository,
     TokenBudgetUpdateRequest,
@@ -29,6 +30,7 @@ from openjarvis.core.platform_auth import (
     SQLiteAuthRepository,
     resolve_platform_db_path,
 )
+from openjarvis.server.platform_routes import feature_repository
 
 ROUTE_PREFIX = "/api/v2/jervis_world/per-tenant-token-budget-fallback-engine"
 ALIAS_PREFIX = "/api/v2/jervis_world/token-budget"
@@ -53,16 +55,7 @@ def _auth_guard(request: Request) -> PlatformAuthGuard:
 
 
 def _repo(request: Request) -> TokenBudgetRepository:
-    repo = getattr(request.app.state, "batch1_f04_repo", None)
-    if repo is not None:
-        return repo
-    db_path = (
-        getattr(request.app.state, "platform_db_path", None)
-        or resolve_platform_db_path()
-    )
-    repo = TokenBudgetRepository(db_path)
-    request.app.state.batch1_f04_repo = repo
-    return repo
+    return feature_repository(request, "batch1_f04_repo", TokenBudgetRepository)
 
 
 def _authenticate(request: Request, required_role: str = "reader") -> AuthPrincipal:
@@ -117,7 +110,9 @@ def _build_subrouter(prefix: str) -> APIRouter:
 
     @sub.get("")
     @sub.get("/items")
-    def list_items(request: Request, limit: int = 50) -> dict[str, Any]:
+    def list_items(
+        request: Request, limit: int = Query(50, ge=1, le=200)
+    ) -> dict[str, Any]:
         principal = _authenticate(request, required_role="reader")
         items = _repo(request).list_by_tenant(principal.tenant_id, limit=limit)
         return {"items": items, "count": len(items)}
@@ -261,7 +256,12 @@ def _build_subrouter(prefix: str) -> APIRouter:
     @sub.delete("/{item_id}")
     def delete_item(item_id: str, request: Request) -> dict[str, Any]:
         principal = _authenticate(request, required_role="writer")
-        deleted = _repo(request).delete(item_id=item_id, tenant_id=principal.tenant_id)
+        try:
+            deleted = _repo(request).delete(
+                item_id=item_id, tenant_id=principal.tenant_id
+            )
+        except Batch01ConflictError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
         if deleted is None:
             raise HTTPException(
                 status_code=404,
@@ -276,6 +276,31 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 },
             )
         return {"deleted": True, "id": item_id, "ledger_preserved": True}
+
+    @sub.post("/{item_id}/reservations/{operation}")
+    def reservation(
+        request: Request,
+        item_id: str,
+        operation: Literal["reserve", "settle"],
+        payload: ReservationRequest,
+    ):
+        principal = _authenticate(request, required_role="writer")
+        try:
+            return _repo(request).reservation(
+                tenant_id=principal.tenant_id,
+                item_id=item_id,
+                key=request.headers.get("Idempotency-Key", "").strip(),
+                tokens=payload.tokens,
+                settle=operation == "settle",
+            )
+        except LookupError as exc:
+            raise HTTPException(404, detail=str(exc)) from exc
+        except Batch01ConflictError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+        except Batch01ValidationError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+        except BudgetExceededError as exc:
+            raise HTTPException(429, detail=str(exc)) from exc
 
     return sub
 

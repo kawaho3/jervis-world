@@ -10,10 +10,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
-import sqlite3
-import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -22,6 +21,8 @@ from typing import Mapping, Optional, Sequence
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
+
+from openjarvis.core.platform_database import RepositoryDatabase, database_for
 
 _ROLE_RANK: dict[str, int] = {
     "reader": 1,
@@ -95,7 +96,7 @@ def sign_hmac_sha256(message: str, secret: str) -> str:
 def verify_hmac_sha256(message: str, signature: str, secret: str) -> bool:
     """Constant-time verification of an HMAC-SHA256 hex signature."""
     expected = sign_hmac_sha256(message, secret)
-    return hmac.compare_digest(expected, signature)
+    return signature.isascii() and hmac.compare_digest(expected, signature)
 
 
 @dataclass(frozen=True)
@@ -142,31 +143,32 @@ def resolve_platform_db_path(explicit: Path | str | None = None) -> Path:
 
 
 class SQLiteAuthRepository:
-    """Thread-safe SQLite WAL repository for API keys, sessions & memberships."""
+    """Platform credentials in the shared database (legacy name for callers)."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
-        self._db_path = resolve_platform_db_path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            check_same_thread=False,
-            timeout=30.0,
-        )
-        self._conn.row_factory = sqlite3.Row
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._conn.executescript(_SCHEMA_SQL)
-            self._conn.commit()
+    def __init__(self, db_path: RepositoryDatabase | Path | str | None = None) -> None:
+        self.database = database_for(db_path)
+        self._owned = self.database is not db_path
+        try:
+            with self.database.transaction("platform:schema") as conn:
+                conn.executescript(_SCHEMA_SQL)
+        except BaseException:
+            self.close()
+            raise
 
     @property
-    def db_path(self) -> Path:
-        return self._db_path
+    def db_path(self) -> Path | None:
+        return self.database.path
 
     def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+        if self._owned:
+            self.database.close()
+
+    @staticmethod
+    def _validate(tenant_id: str, actor_id: str, roles: Sequence[str]) -> None:
+        if not tenant_id.strip() or not actor_id.strip():
+            raise ValueError("Tenant and actor required")
+        if not roles or any(role not in _ROLE_RANK for role in roles):
+            raise ValueError("Unknown or missing role")
 
     def create_api_key(
         self,
@@ -177,6 +179,8 @@ class SQLiteAuthRepository:
         expires_in_seconds: Optional[float] = None,
     ) -> str:
         """Mint a new API key, persist only its SHA-256 digest, and return raw key."""
+        if expires_in_seconds is not None and not math.isfinite(expires_in_seconds):
+            raise ValueError("Invalid expiry")
         raw_key = f"jw_{secrets.token_urlsafe(32)}"
         key_hash = sha256_hex(raw_key)
         key_id = f"key_{uuid.uuid4().hex}"
@@ -184,9 +188,10 @@ class SQLiteAuthRepository:
         expires_at = (
             now + float(expires_in_seconds) if expires_in_seconds is not None else None
         )
+        self._validate(tenant_id, actor_id, roles)
         roles_json = json.dumps(list(roles))
-        with self._lock:
-            self._conn.execute(
+        with self.database.transaction(f"credentials:{tenant_id}") as conn:
+            conn.execute(
                 """
                 INSERT INTO platform_api_keys
                     (id, tenant_id, actor_id, key_hash, roles_json,
@@ -203,31 +208,29 @@ class SQLiteAuthRepository:
                     now,
                 ),
             )
-            self._conn.commit()
         return raw_key
 
     def revoke_api_key(self, raw_key: str) -> None:
         """Revoke an API key by its SHA-256 hash."""
         key_hash = sha256_hex(raw_key)
-        with self._lock:
-            self._conn.execute(
+        with self.database.transaction(key_hash) as conn:
+            conn.execute(
                 "UPDATE platform_api_keys SET revoked = 1 WHERE key_hash = ?",
                 (key_hash,),
             )
-            self._conn.commit()
 
     def lookup_api_key(self, raw_key: str) -> Optional[AuthPrincipal]:
-        """Resolve an active, non-expired API key from SQLite."""
+        """Resolve an active, non-expired API key from storage."""
         key_hash = sha256_hex(raw_key)
-        with self._lock:
-            row = self._conn.execute(
+        with self.database.transaction() as conn:
+            row = conn.execute(
                 "SELECT * FROM platform_api_keys WHERE key_hash = ?",
                 (key_hash,),
             ).fetchone()
         if row is None or int(row["revoked"]) != 0:
             return None
         expires_at = row["expires_at"]
-        if expires_at is not None and float(expires_at) < time.time():
+        if expires_at is not None and float(expires_at) <= time.time():
             return None
         if not hmac.compare_digest(str(row["key_hash"]), key_hash):
             return None
@@ -249,14 +252,17 @@ class SQLiteAuthRepository:
         ttl_seconds: float = 3600.0,
     ) -> str:
         """Create a DB-backed session token and tenant membership record."""
+        if not math.isfinite(ttl_seconds):
+            raise ValueError("Invalid session lifetime")
         raw_token = f"jws_{secrets.token_urlsafe(32)}"
         session_hash = sha256_hex(raw_token)
         session_id = f"sess_{uuid.uuid4().hex}"
         now = time.time()
         expires_at = now + float(ttl_seconds)
+        self._validate(tenant_id, actor_id, roles)
         roles_json = json.dumps(list(roles))
-        with self._lock:
-            self._conn.execute(
+        with self.database.transaction(f"credentials:{tenant_id}") as conn:
+            conn.execute(
                 """
                 INSERT INTO platform_sessions
                     (session_id, session_hash, actor_id,
@@ -265,7 +271,7 @@ class SQLiteAuthRepository:
                 """,
                 (session_id, session_hash, actor_id, expires_at, now),
             )
-            self._conn.execute(
+            conn.execute(
                 """
                 INSERT INTO platform_memberships
                     (tenant_id, actor_id, roles_json, active, created_at)
@@ -275,8 +281,15 @@ class SQLiteAuthRepository:
                 """,
                 (tenant_id, actor_id, roles_json, now),
             )
-            self._conn.commit()
         return raw_token
+
+    def revoke_session(self, raw_token: str) -> None:
+        """Invalidate a session in every tenant without persisting plaintext."""
+        with self.database.transaction(sha256_hex(raw_token)) as conn:
+            conn.execute(
+                "UPDATE platform_sessions SET revoked=1 WHERE session_hash=?",
+                (sha256_hex(raw_token),),
+            )
 
     def lookup_session(
         self,
@@ -285,18 +298,18 @@ class SQLiteAuthRepository:
     ) -> Optional[AuthPrincipal]:
         """Verify session token AND active membership in requested tenant."""
         session_hash = sha256_hex(raw_token)
-        with self._lock:
-            sess = self._conn.execute(
+        with self.database.transaction() as conn:
+            sess = conn.execute(
                 "SELECT * FROM platform_sessions WHERE session_hash = ?",
                 (session_hash,),
             ).fetchone()
             if sess is None or int(sess["revoked"]) != 0:
                 return None
-            if float(sess["expires_at"]) < time.time():
+            if float(sess["expires_at"]) <= time.time():
                 return None
             if not hmac.compare_digest(str(sess["session_hash"]), session_hash):
                 return None
-            membership = self._conn.execute(
+            membership = conn.execute(
                 """
                 SELECT * FROM platform_memberships
                 WHERE tenant_id = ? AND actor_id = ? AND active = 1
@@ -344,6 +357,14 @@ class PlatformAuthGuard:
         """Authenticate strictly from DB-backed API key or session token."""
         lower = {k.lower(): v.strip() for k, v in headers.items()}
 
+        if (
+            sum(
+                bool(lower.get(name))
+                for name in ("authorization", "x-api-key", "x-session-token")
+            )
+            > 1
+        ):
+            raise PlatformAuthError(401, "AMBIGUOUS_CREDENTIALS", "Use one credential.")
         raw_key: Optional[str] = None
         auth_header = lower.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
@@ -382,6 +403,8 @@ class PlatformAuthGuard:
                 "Valid Bearer API key or session token is required.",
             )
 
+        # API keys are already scoped in storage. X-Tenant-Id only selects
+        # a verified membership for a session, never a different API key tenant.
         if not principal.has_role(required_role):
             raise PlatformAuthError(
                 403,
@@ -397,10 +420,16 @@ class PlatformAuthGuard:
         required_role: str = "reader",
     ) -> AuthPrincipal:
         """Authenticate an incoming FastAPI Request."""
-        return self.authenticate_headers(
-            dict(request.headers),
-            required_role=required_role,
-        )
+        for name in ("authorization", "x-api-key", "x-session-token", "x-tenant-id"):
+            if len(request.headers.getlist(name)) > 1:
+                raise PlatformAuthError(
+                    401, "AMBIGUOUS_CREDENTIALS", "Duplicate header."
+                )
+        headers = dict(request.headers)
+        if getattr(request.state, "server_key_verified", False):
+            # The outer middleware consumed this independent server credential.
+            headers.pop("authorization", None)
+        return self.authenticate_headers(headers, required_role=required_role)
 
     @staticmethod
     def assert_tenant_ownership(
@@ -408,7 +437,7 @@ class PlatformAuthGuard:
         record_tenant_id: str,
     ) -> None:
         """Prevent cross-tenant IDOR by asserting exact tenant match."""
-        if not hmac.compare_digest(principal.tenant_id, record_tenant_id):
+        if principal.tenant_id != record_tenant_id:
             raise PlatformAuthError(
                 403,
                 "FORBIDDEN_TENANT",

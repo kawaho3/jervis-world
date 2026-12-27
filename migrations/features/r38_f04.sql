@@ -33,3 +33,14 @@ CREATE TABLE IF NOT EXISTS jervis_world_core_f04_ledger (
 
 CREATE INDEX IF NOT EXISTS idx_f04_ledger_tenant_budget
     ON jervis_world_core_f04_ledger (tenant_id, budget_id, created_at);
+
+CREATE TABLE IF NOT EXISTS jw_f04_holds (
+    tenant_id TEXT NOT NULL,
+    budget_id TEXT NOT NULL REFERENCES jervis_world_core_f04_state_f04(id),
+    request_key TEXT NOT NULL,
+    reserved INTEGER NOT NULL CHECK (reserved > 0),
+    measured INTEGER CHECK (measured >= 0 AND measured <= reserved),
+    created_at DOUBLE PRECISION NOT NULL,
+    settled_at DOUBLE PRECISION,
+    PRIMARY KEY (tenant_id, budget_id, request_key)
+);

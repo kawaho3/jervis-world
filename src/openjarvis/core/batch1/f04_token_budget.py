@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import hmac
-import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -19,7 +16,12 @@ from openjarvis.core.batch1._shared import (
     Batch01ValidationError,
     canonical_json,
 )
-from openjarvis.core.platform_auth import resolve_platform_db_path, sha256_hex
+from openjarvis.core.platform_auth import sha256_hex
+from openjarvis.core.platform_database import (
+    RepositoryDatabase,
+    Transaction,
+    database_for,
+)
 
 EVENT_TYPE_F04 = "com.kestrel.r38.per_tenant_token_budget_fallback_engine.v1"
 ENTITY_F04 = "jervis_world_core_f04_state_f04"
@@ -56,6 +58,17 @@ CREATE TABLE IF NOT EXISTS {LEDGER_F04} (
 );
 CREATE INDEX IF NOT EXISTS idx_f04_ledger_tenant_budget
     ON {LEDGER_F04} (tenant_id, budget_id, created_at);
+
+CREATE TABLE IF NOT EXISTS jw_f04_holds (
+    tenant_id TEXT NOT NULL,
+    budget_id TEXT NOT NULL REFERENCES jervis_world_core_f04_state_f04(id),
+    request_key TEXT NOT NULL,
+    reserved INTEGER NOT NULL CHECK (reserved > 0),
+    measured INTEGER CHECK (measured >= 0 AND measured <= reserved),
+    created_at DOUBLE PRECISION NOT NULL,
+    settled_at DOUBLE PRECISION,
+    PRIMARY KEY (tenant_id, budget_id, request_key)
+);
 """
 
 
@@ -84,35 +97,34 @@ class TokenBudgetUpdateRequest(BaseModel):
     reason: str = Field(default="inference_usage", min_length=1, max_length=128)
 
 
+class ReservationRequest(BaseModel):
+    """The caller supplies a maximum before dispatch and actual usage at settlement."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    tokens: int = Field(ge=0, le=100_000_000)
+
+
+def _pending(conn: Transaction, tenant: str, budget: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(reserved), 0) AS total FROM jw_f04_holds "
+        "WHERE tenant_id=? AND budget_id=? AND measured IS NULL",
+        (tenant, budget),
+    ).fetchone()
+    return int(row["total"])
+
+
 class TokenBudgetRepository:
     """SQLite WAL repository for token budgets with append-only usage ledger."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
-        self._db_path = resolve_platform_db_path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: RepositoryDatabase | Path | str | None = None) -> None:
+        self._db = database_for(db_path)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            check_same_thread=False,
-            timeout=30.0,
-        )
-        self._conn.row_factory = sqlite3.Row
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.executescript(_SCHEMA_SQL)
-            self._conn.commit()
-
-    @contextmanager
-    def _write_transaction(self) -> Iterator[None]:
-        # The budget row and its append-only ledger must share one transaction
-        # across both reads and writes, even with separate API workers.
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            yield
+        with self._db.transaction("platform:schema") as conn:
+            conn.executescript(_SCHEMA_SQL)
 
     def total_ledger_consumed(self, tenant_id: str, budget_id: str) -> int:
-        with self._lock:
-            row = self._conn.execute(
+        with self._db.transaction() as conn:
+            row = conn.execute(
                 f"SELECT COALESCE(SUM(tokens_delta), 0) AS total "
                 f"FROM {LEDGER_F04} WHERE tenant_id = ? AND budget_id = ?",
                 (tenant_id, budget_id),
@@ -134,8 +146,8 @@ class TokenBudgetRepository:
         payload_json = canonical_json(payload_dict)
         payload_hash = sha256_hex(payload_json)
 
-        with self._write_transaction():
-            existing = self._conn.execute(
+        with self._db.transaction(f"f04:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F04} "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
                 (tenant_id, idempotency_key),
@@ -158,7 +170,7 @@ class TokenBudgetRepository:
                 f"{rec_id}:{tenant_id}:{payload.budget_tokens}:"
                 f"{payload.initial_consume_tokens}:1"
             )
-            self._conn.execute(
+            conn.execute(
                 f"""
                 INSERT INTO {ENTITY_F04}
                     (id, tenant_id, idempotency_key, budget_tokens,
@@ -186,7 +198,7 @@ class TokenBudgetRepository:
                 entry_hash = sha256_hex(
                     f"{entry_id}:{rec_id}:{payload.initial_consume_tokens}:init"
                 )
-                self._conn.execute(
+                conn.execute(
                     f"""
                     INSERT INTO {LEDGER_F04}
                         (entry_id, tenant_id, budget_id, tokens_delta,
@@ -203,23 +215,23 @@ class TokenBudgetRepository:
                         now,
                     ),
                 )
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F04} WHERE id = ?",
                 (rec_id,),
             ).fetchone()
             return dict(row), True
 
     def get_by_id(self, item_id: str) -> Optional[dict[str, Any]]:
-        with self._lock:
-            row = self._conn.execute(
+        with self._db.transaction() as conn:
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F04} WHERE id = ?",
                 (item_id,),
             ).fetchone()
             return dict(row) if row is not None else None
 
     def list_by_tenant(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._db.transaction() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM {ENTITY_F04} WHERE tenant_id = ? "
                 "AND status != 'DELETED' ORDER BY updated_at DESC LIMIT ?",
                 (tenant_id, limit),
@@ -233,8 +245,8 @@ class TokenBudgetRepository:
         tenant_id: str,
         payload: TokenBudgetUpdateRequest,
     ) -> Optional[dict[str, Any]]:
-        with self._write_transaction():
-            existing = self._conn.execute(
+        with self._db.transaction(f"f04:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F04} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -250,19 +262,23 @@ class TokenBudgetRepository:
                 )
             budget = int(existing["budget_tokens"])
             consumed = int(existing["consumed_tokens"]) + payload.consume_tokens
-            if consumed > budget:
+            if existing["status"] == "PAUSED" and payload.consume_tokens:
+                raise Batch01ConflictError("Budget paused")
+            if consumed + _pending(conn, tenant_id, item_id) > budget:
                 raise BudgetExceededError(
                     f"Token budget exceeded ({consumed} > {budget})."
                 )
-            next_status = payload.status or (
-                "EXHAUSTED" if consumed >= budget else str(existing["status"])
+            next_status = (
+                "EXHAUSTED"
+                if consumed >= budget
+                else (payload.status or str(existing["status"]))
             )
             next_ver = current_ver + 1
             now = time.time()
             checksum = sha256_hex(
                 f"{existing['audit_checksum']}:{consumed}:{next_status}:{next_ver}"
             )
-            self._conn.execute(
+            conn.execute(
                 f"""
                 UPDATE {ENTITY_F04}
                 SET consumed_tokens = ?, status = ?, version = ?,
@@ -285,7 +301,7 @@ class TokenBudgetRepository:
                 entry_hash = sha256_hex(
                     f"{entry_id}:{item_id}:{payload.consume_tokens}:{payload.reason}"
                 )
-                self._conn.execute(
+                conn.execute(
                     f"""
                     INSERT INTO {LEDGER_F04}
                         (entry_id, tenant_id, budget_id, tokens_delta,
@@ -302,7 +318,7 @@ class TokenBudgetRepository:
                         now,
                     ),
                 )
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F04} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -310,8 +326,8 @@ class TokenBudgetRepository:
 
     def delete(self, *, item_id: str, tenant_id: str) -> Optional[bool]:
         """Soft-delete budget row while NEVER refunding or erasing ledger rows."""
-        with self._write_transaction():
-            existing = self._conn.execute(
+        with self._db.transaction(f"f04:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT tenant_id, status FROM {ENTITY_F04} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -319,10 +335,107 @@ class TokenBudgetRepository:
                 return None
             if str(existing["tenant_id"]) != tenant_id:
                 return False
+            if _pending(conn, tenant_id, item_id):
+                raise Batch01ConflictError(
+                    "Settle outstanding reservations before deletion"
+                )
             now = time.time()
-            self._conn.execute(
+            conn.execute(
                 f"UPDATE {ENTITY_F04} SET status = 'DELETED', updated_at = ? "
                 "WHERE id = ? AND tenant_id = ?",
                 (now, item_id, tenant_id),
             )
             return True
+
+    def reservation(
+        self, *, tenant_id: str, item_id: str, key: str, tokens: int, settle: bool
+    ) -> dict[str, Any]:
+        """Hold capacity across dispatch. Settle once, with zero for cancellation."""
+        if (
+            not 1 <= len(key.strip()) <= 256
+            or tokens < 0
+            or (not settle and not tokens)
+        ):
+            raise Batch01ValidationError("Invalid reservation key or token count")
+        params = (tenant_id, item_id, key)
+        with self._db.transaction(f"f04:{tenant_id}") as conn:
+            row = conn.execute(
+                f"SELECT * FROM {ENTITY_F04} WHERE tenant_id=? AND id=?", params[:2]
+            ).fetchone()
+            if row is None or row["status"] == "DELETED":
+                raise LookupError("Unknown budget")
+            prior = conn.execute(
+                "SELECT * FROM jw_f04_holds WHERE tenant_id=? "
+                "AND budget_id=? AND request_key=?",
+                params,
+            ).fetchone()
+            now = time.time()
+            if not settle:
+                if prior is not None:
+                    if prior["reserved"] != tokens:
+                        raise Batch01ConflictError("Reservation key reused")
+                    return dict(prior)
+                if row["status"] not in ("ACTIVE", "DEGRADED"):
+                    raise Batch01ConflictError("Inactive budget")
+                if (
+                    tokens + row["consumed_tokens"] + _pending(conn, tenant_id, item_id)
+                    > row["budget_tokens"]
+                ):
+                    raise BudgetExceededError("Insufficient unreserved capacity")
+                conn.execute(
+                    "INSERT INTO jw_f04_holds "
+                    "(tenant_id,budget_id,request_key,reserved,created_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (*params, tokens, now),
+                )
+            else:
+                if prior is None:
+                    raise LookupError("Unknown reservation")
+                if prior["measured"] is not None:
+                    if prior["measured"] != tokens:
+                        raise Batch01ConflictError("Usage already settled")
+                    return dict(prior)
+                if tokens > prior["reserved"]:
+                    raise BudgetExceededError("Usage exceeds reservation")
+                consumed = row["consumed_tokens"] + tokens
+                status = (
+                    "EXHAUSTED" if consumed == row["budget_tokens"] else row["status"]
+                )
+                version = row["version"] + 1
+                digest = sha256_hex(
+                    canonical_json(
+                        [row["audit_checksum"], key, tokens, status, version]
+                    )
+                )
+                conn.execute(
+                    "UPDATE jw_f04_holds SET measured=?,settled_at=? "
+                    "WHERE tenant_id=? "
+                    "AND budget_id=? AND request_key=?",
+                    (tokens, now, *params),
+                )
+                conn.execute(
+                    f"UPDATE {ENTITY_F04} SET consumed_tokens=?, version=?, status=?, "
+                    "audit_checksum=?,updated_at=? WHERE tenant_id=? AND id=?",
+                    (consumed, version, status, digest, now, tenant_id, item_id),
+                )
+                if tokens:
+                    conn.execute(
+                        f"INSERT INTO {LEDGER_F04} (entry_id,tenant_id,budget_id,"
+                        "tokens_delta,reason,audit_checksum,created_at) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        (
+                            uuid.uuid4().hex,
+                            tenant_id,
+                            item_id,
+                            tokens,
+                            "settlement",
+                            digest,
+                            now,
+                        ),
+                    )
+            result = conn.execute(
+                "SELECT * FROM jw_f04_holds WHERE tenant_id=? "
+                "AND budget_id=? AND request_key=?",
+                params,
+            ).fetchone()
+            return dict(result)
