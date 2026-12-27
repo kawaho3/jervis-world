@@ -1,0 +1,15 @@
+{
+  "create": {
+    "idp_protocol": "oidc",
+    "idp_issuer": "https://example.org",
+    "scim_group_id": "staff",
+    "member_subjects": [
+      "s1"
+    ],
+    "target_resource": "project:7"
+  },
+  "update": {
+    "status": "paused"
+  },
+  "instructions": "Map an identity group to a resource. Pausing removes active mappings until resumed."
+}
