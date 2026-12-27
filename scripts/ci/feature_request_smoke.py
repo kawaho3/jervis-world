@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import uvicorn
+from control_server import ControlServer
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -44,12 +45,13 @@ def run(numbers):
         app.mount("/", StaticFiles(directory=static, html=True))
         sock.bind(("127.0.0.1", 0))
         base = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="on"))
+        server = ControlServer(uvicorn.Config(app, log_level="error", lifespan="on"))
         runner = threading.Thread(
             target=server.run, kwargs={"sockets": [sock]}, daemon=True
         )
         runner.start()
         try:
+            server.wait_until_ready()
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(
                     executable_path=os.environ.get("CHROMIUM_PATH")
