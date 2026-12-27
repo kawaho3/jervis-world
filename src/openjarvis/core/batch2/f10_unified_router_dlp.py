@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import hmac
+import json
 import re
-import sqlite3
 import threading
 import time
 import uuid
@@ -19,7 +19,11 @@ from openjarvis.core.batch1._shared import (
     SlidingWindowCircuitBreaker,
     canonical_json,
 )
-from openjarvis.core.platform_auth import resolve_platform_db_path, sha256_hex
+from openjarvis.core.platform_auth import sha256_hex
+from openjarvis.core.platform_database import (
+    RepositoryDatabase,
+    database_for,
+)
 
 EVENT_TYPE_F10 = "com.kestrel.r38.r38_unified_ai_router_dlp_guardrails.v1"
 ENTITY_F10 = "jervis_world_ai_routing_traces_f10"
@@ -53,7 +57,7 @@ _INJECTION_RE = re.compile(
     r"(ignore\s+previous\s+instructions|reveal\s+system\s+prompt|jailbreak)",
     re.IGNORECASE,
 )
-_SECRET_RE = re.compile(r"\b(AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{16,})\b")
+_SECRET_RE = re.compile(r"\b(AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,})\b")
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 
 _CANDIDATES: tuple[tuple[str, str, float, float, float], ...] = (
@@ -141,28 +145,28 @@ def evaluate_dlp_and_pareto(
     return (best_prov, best_model, best_score, dlp_verdict, redacted, "ROUTED")
 
 
-class UnifiedRouterDLPRepository:
-    """Thread-safe SQLite WAL repository for R38-F10 unified router & DLP traces."""
+def _safe_record(row) -> dict[str, Any]:
+    """Also protect records created before redaction at rest."""
+    result = dict(row)
+    payload = json.loads(result["payload_json"])
+    payload["prompt"] = result["redacted_prompt"]
+    result["payload_json"] = canonical_json(payload)
+    return result
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
-        self._db_path = resolve_platform_db_path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+
+class UnifiedRouterDLPRepository:
+    """Transactional repository for R38-F10 unified router & DLP traces."""
+
+    def __init__(self, db_path: RepositoryDatabase | Path | str | None = None) -> None:
+        self._db = database_for(db_path)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            check_same_thread=False,
-            timeout=30.0,
-        )
-        self._conn.row_factory = sqlite3.Row
         self.breaker = SlidingWindowCircuitBreaker(
             failure_threshold=5,
             window_seconds=30.0,
         )
         self._degraded_tenants: set[str] = set()
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.executescript(_SCHEMA_SQL)
-            self._conn.commit()
+        with self._db.transaction("platform:schema") as conn:
+            conn.executescript(_SCHEMA_SQL)
 
     def is_tenant_degraded(self, tenant_id: str) -> bool:
         with self._lock:
@@ -183,8 +187,8 @@ class UnifiedRouterDLPRepository:
         payload_json = canonical_json(payload_dict)
         payload_hash = sha256_hex(payload_json)
 
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f10:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F10} "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
                 (tenant_id, idempotency_key),
@@ -194,7 +198,7 @@ class UnifiedRouterDLPRepository:
                     raise Batch01ConflictError(
                         "Idempotency-Key already used with a different payload."
                     )
-                return dict(existing), False
+                return _safe_record(existing), False
 
             degraded = self.is_tenant_degraded(tenant_id)
             if degraded and not payload.allow_offline_fallback:
@@ -205,12 +209,14 @@ class UnifiedRouterDLPRepository:
                 payload,
                 degraded=degraded,
             )
+            # Preserve the original request digest for replay, never the secret.
+            payload_json = canonical_json({**payload_dict, "prompt": redacted})
             now = time.time()
             rec_id = f"f10_{uuid.uuid4().hex}"
             checksum = sha256_hex(
                 f"{rec_id}:{tenant_id}:{prov}:{model}:{verdict}:{payload_hash}:1"
             )
-            self._conn.execute(
+            conn.execute(
                 f"""
                 INSERT INTO {ENTITY_F10}
                     (id, tenant_id, idempotency_key, selected_provider,
@@ -239,29 +245,28 @@ class UnifiedRouterDLPRepository:
                     now,
                 ),
             )
-            self._conn.commit()
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F10} WHERE id = ?",
                 (rec_id,),
             ).fetchone()
-            return dict(row), True
+            return _safe_record(row), True
 
     def get_by_id(self, item_id: str) -> Optional[dict[str, Any]]:
-        with self._lock:
-            row = self._conn.execute(
+        with self._db.transaction() as conn:
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F10} WHERE id = ?",
                 (item_id,),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return _safe_record(row) if row is not None else None
 
     def list_by_tenant(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._db.transaction() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM {ENTITY_F10} WHERE tenant_id = ? "
                 "ORDER BY updated_at DESC LIMIT ?",
                 (tenant_id, limit),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [_safe_record(r) for r in rows]
 
     def update(
         self,
@@ -270,8 +275,8 @@ class UnifiedRouterDLPRepository:
         tenant_id: str,
         payload: UnifiedRouterDLPUpdateRequest,
     ) -> Optional[dict[str, Any]]:
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f10:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F10} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -285,12 +290,17 @@ class UnifiedRouterDLPRepository:
                     f"Version mismatch: expected {payload.expected_version}, "
                     f"actual {current_ver}."
                 )
+            if existing["dlp_verdict"] == "BLOCK" and payload.status not in {
+                "BLOCKED_DLP",
+                "ARCHIVED",
+            }:
+                raise Batch01ConflictError("A blocked decision cannot be dispatched")
             next_ver = current_ver + 1
             now = time.time()
             checksum = sha256_hex(
                 f"{existing['audit_checksum']}:{payload.status}:{next_ver}"
             )
-            self._conn.execute(
+            conn.execute(
                 f"""
                 UPDATE {ENTITY_F10}
                 SET status = ?, version = ?, audit_checksum = ?, updated_at = ?
@@ -306,16 +316,15 @@ class UnifiedRouterDLPRepository:
                     current_ver,
                 ),
             )
-            self._conn.commit()
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F10} WHERE id = ?",
                 (item_id,),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return _safe_record(row) if row is not None else None
 
     def delete(self, *, item_id: str, tenant_id: str) -> Optional[bool]:
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f10:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT tenant_id FROM {ENTITY_F10} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -323,9 +332,8 @@ class UnifiedRouterDLPRepository:
                 return None
             if str(existing["tenant_id"]) != tenant_id:
                 return False
-            self._conn.execute(
+            conn.execute(
                 f"DELETE FROM {ENTITY_F10} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             )
-            self._conn.commit()
             return True

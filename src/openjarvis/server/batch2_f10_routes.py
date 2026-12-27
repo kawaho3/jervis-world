@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.batch1._shared import (
@@ -27,6 +28,7 @@ from openjarvis.core.platform_auth import (
     SQLiteAuthRepository,
     resolve_platform_db_path,
 )
+from openjarvis.server.platform_routes import feature_repository
 
 ROUTE_PREFIX = "/api/v2/jervis_world/r38-unified-ai-router-dlp-guardrails"
 ALIAS_PREFIX = "/api/v2/jervis_world/unified-router-dlp"
@@ -51,16 +53,7 @@ def _auth_guard(request: Request) -> PlatformAuthGuard:
 
 
 def _repo(request: Request) -> UnifiedRouterDLPRepository:
-    repo = getattr(request.app.state, "batch2_f10_repo", None)
-    if repo is not None:
-        return repo
-    db_path = (
-        getattr(request.app.state, "platform_db_path", None)
-        or resolve_platform_db_path()
-    )
-    repo = UnifiedRouterDLPRepository(db_path)
-    request.app.state.batch2_f10_repo = repo
-    return repo
+    return feature_repository(request, "batch2_f10_repo", UnifiedRouterDLPRepository)
 
 
 def _authenticate(request: Request, required_role: str = "reader") -> AuthPrincipal:
@@ -86,7 +79,9 @@ def _build_subrouter(prefix: str) -> APIRouter:
 
     @sub.get("")
     @sub.get("/items")
-    def list_items(request: Request, limit: int = 50) -> dict[str, Any]:
+    def list_items(
+        request: Request, limit: int = Query(50, ge=1, le=200)
+    ) -> dict[str, Any]:
         principal = _authenticate(request, required_role="reader")
         items = _repo(request).list_by_tenant(principal.tenant_id, limit=limit)
         return {"items": items, "count": len(items)}
@@ -143,17 +138,29 @@ def _build_subrouter(prefix: str) -> APIRouter:
         return {"created": created, "item": record, "event": envelope}
 
     @sub.post("/stream")
-    async def stream_unified(
+    def stream_unified(
         payload: UnifiedRouterDLPCreateRequest,
         request: Request,
     ) -> StreamingResponse:
         principal = _authenticate(request, required_role="writer")
-        idem = request.headers.get("Idempotency-Key", "").strip() or "stream-auto"
-        record, _ = _repo(request).create(
-            tenant_id=principal.tenant_id,
-            idempotency_key=idem,
-            payload=payload,
+        idem = (
+            request.headers.get("Idempotency-Key", "").strip()
+            or f"stream-{uuid4().hex}"
         )
+        try:
+            record, _ = _repo(request).create(
+                tenant_id=principal.tenant_id,
+                idempotency_key=idem,
+                payload=payload,
+            )
+        except Batch01ConflictError as exc:
+            raise HTTPException(
+                409, detail=str(exc), headers={"Cache-Control": "no-store"}
+            ) from exc
+        except Batch01ValidationError as exc:
+            raise HTTPException(
+                400, detail=str(exc), headers={"Cache-Control": "no-store"}
+            ) from exc
 
         async def _events() -> AsyncIterator[str]:
             yield f"event: started\ndata: {json.dumps({'feature': 'R38-F10'})}\n\n"

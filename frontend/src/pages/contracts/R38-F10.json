@@ -1,0 +1,9 @@
+{
+  "create": {
+    "prompt": "explain access control"
+  },
+  "update": {
+    "status": "ARCHIVED"
+  },
+  "instructions": "Check a prompt before routing it. A blocked decision cannot be dispatched."
+}

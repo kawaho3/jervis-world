@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 colbert = pytest.importorskip("colbert")
@@ -17,7 +19,8 @@ def _make_backend() -> ColBERTMemory:
     """Create a ColBERTMemory and ensure it is registered."""
     if not MemoryRegistry.contains("colbert"):
         MemoryRegistry.register_value("colbert", ColBERTMemory)
-    return ColBERTMemory()
+    checkpoint = os.getenv("JERVIS_TEST_COLBERT_DIR")
+    return ColBERTMemory(checkpoint=checkpoint) if checkpoint else ColBERTMemory()
 
 
 # -- registration -----------------------------------------------------------
@@ -162,3 +165,22 @@ def test_event_bus_retrieve():
         assert events[0].data["num_results"] >= 0
     finally:
         mod.get_event_bus = original
+
+
+def test_failed_checkpoint_load_does_not_leave_a_document(monkeypatch):
+    backend = _make_backend()
+
+    def fail():
+        raise OSError("test checkpoint load failed")
+
+    monkeypatch.setattr(backend, "_load_checkpoint", fail)
+    with pytest.raises(OSError, match="test checkpoint load failed"):
+        backend.store("Do not retain a record without an embedding.")
+    assert backend.count() == 0
+    assert backend.retrieve("") == []
+
+
+def test_document_encoder_keeps_tokens_beyond_query_limit():
+    backend = _make_backend()
+    doc_id = backend.store("The quick brown fox crossed the quiet forest. " * 20)
+    assert backend._embeddings[doc_id].shape[0] > 64
