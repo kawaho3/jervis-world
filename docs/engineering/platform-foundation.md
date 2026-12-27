@@ -148,3 +148,41 @@ creates a temporary database and verifies creation, denial for a different
 tenant, update and version read-back. The frontend workflow discovers all
 installed contracts. The F01 form has its own stale-write and revocation
 test. Keep the real provider and collector tests separate from UI evidence.
+
+## Regressions to exercise before handoff
+
+Run the same suite on the feature branch as on the foundation. The foundation
+alone mounts no numbered routers. Installing one adds the database and signing
+checks to application startup. A passing test without that router can miss an
+actual startup failure. Include the server lifecycle tests in the first run.
+
+1. For tests that need a live lifespan, issue a fresh signing secret and point
+   the database at disposable storage. Scope these settings to the test.
+   Keep the missing-secret rejection test. Do not relax the production guard.
+2. Seed rows from the previous schema. Damage a later row in the disposable
+   copy and check that an earlier write and the migration marker roll back
+   together. Repair and restart twice. Compare request digests, versions and
+   per-tenant clocks. See the inspection and routing upgrades in #23 and #30.
+3. For chargeable operations, stop a worker after the claim. Exercise the
+   recovery path from a second worker. A missing response can still mean
+   a billable call. Preserve the claim until the outcome is known (#21, #24).
+4. For failover, race two recovery attempts after cooldown. Check lease
+   expiry, denial across tenants, late callbacks and charged usage (#79).
+   Record the actual provider switch latency separately from decision time.
+5. Bind browser tests to a loopback socket. Use the startup signal from
+   `scripts/ci/control_server.py` before opening a page. A bound port alone
+   does not establish that the application has accepted its first request.
+
+Run the repository lint commands against the entire installed tree. The
+hosted lint job stops at its security prerequisite if an audit fails.
+
+```sh
+.venv/bin/ruff check src/ tests/
+.venv/bin/ruff format --check src/ tests/
+.venv/bin/python -m pytest -q tests/server/test_mcp_tools_cache.py tests/core/test_platform_routes.py
+```
+
+Record which checks ran on the individual head, which ran after combining
+features, and which need external infrastructure. Retain the first failing
+test and link its corrected run. Keep the integration tracker open until each
+provider and hardware claim has evidence for the intended deployment.

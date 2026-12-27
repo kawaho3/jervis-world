@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -14,6 +15,14 @@ pytest.importorskip("fastapi", reason="fastapi required for server route tests")
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def platform_lifespan(tmp_path, monkeypatch):
+    """Use fresh signing material and a disposable store when features mount."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("OPENJARVIS_PLATFORM_DB", str(tmp_path / "platform.db"))
+    monkeypatch.setenv("OPENJARVIS_SIGNING_SECRET", secrets.token_urlsafe(48))
 
 
 class _FakeAppState:
@@ -223,6 +232,7 @@ def test_preloaded_duplicate_names_are_first_wins(mock_load_config: MagicMock):
     assert adapters == {"duplicate": first}
 
 
+@pytest.mark.usefixtures("platform_lifespan")
 def test_app_shutdown_stops_scheduler_before_closing_shared_mcp_clients() -> None:
     """Shutdown quiesces and drains every user of the shared MCP pool."""
 
@@ -297,6 +307,7 @@ def test_app_shutdown_stops_scheduler_before_closing_shared_mcp_clients() -> Non
         _start_managed_worker(app.state, lambda: None, name="too-late-worker")
 
 
+@pytest.mark.usefixtures("platform_lifespan")
 def test_shutdown_interrupts_mcp_client_during_lazy_initialization() -> None:
     """A client is registered before initialize() can block on transport I/O."""
 
@@ -367,6 +378,7 @@ def test_shutdown_interrupts_mcp_client_during_lazy_initialization() -> None:
     assert getattr(app.state, "_mcp_tools_cache", None) is None
 
 
+@pytest.mark.usefixtures("platform_lifespan")
 def test_app_shutdown_closes_lazily_created_memory_backend(monkeypatch) -> None:
     """A backend opened by a managed route is owned and closed by the app."""
 
@@ -393,6 +405,7 @@ def test_app_shutdown_closes_lazily_created_memory_backend(monkeypatch) -> None:
     assert app.state.memory_backend is None
 
 
+@pytest.mark.usefixtures("platform_lifespan")
 def test_app_shutdown_keeps_owned_memory_open_for_live_worker(monkeypatch) -> None:
     """A timed-out worker must never resume against a closed backend."""
 
@@ -457,6 +470,7 @@ def test_app_shutdown_keeps_owned_memory_open_for_live_worker(monkeypatch) -> No
         shutdown_thread.join(timeout=2)
 
 
+@pytest.mark.usefixtures("platform_lifespan")
 def test_app_shutdown_leaves_borrowed_memory_backend_open() -> None:
     """An injected backend remains owned by its caller unless opted in."""
 
