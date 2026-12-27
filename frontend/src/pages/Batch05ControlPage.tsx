@@ -1,3 +1,4 @@
+import { contractFor, FeatureRequestEditor } from './FeatureRequestEditor';
 import { platformFetch } from '../lib/api';
 import {
   useCallback,
@@ -407,6 +408,8 @@ export function Batch05ControlPage() {
   const [customIdempotencyKey, setCustomIdempotencyKey] = useState<string>('');
 
   const activeFeature = FEATURES[activeIndex] ?? FEATURES[0];
+
+  const nativeContract = contractFor(activeFeature.code);
 
   const buildHeaders = useCallback(
     (options?: { includeJson?: boolean; idempotencyKey?: string }): Headers => {
@@ -1206,7 +1209,15 @@ export function Batch05ControlPage() {
             </div>
 
             <div className="lg:col-span-5">
-              <form
+              {nativeContract ? (
+                <FeatureRequestEditor
+                  code={activeFeature.code} endpoint={activeFeature.endpoint}
+                  token={bearerToken} contract={nativeContract}
+                  record={editingRecord ?? undefined}
+                  cancel={editingRecord ? startCreate : undefined}
+                  refresh={() => fetchRecords(activeFeature)}
+                />
+              ) : <form
                 onSubmit={(e) => void handleSubmit(e)}
                 className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5"
                 aria-label={
@@ -1418,7 +1429,7 @@ export function Batch05ControlPage() {
                     <span>{editingRecord ? 'Save Changes' : 'Create Record'}</span>
                   </button>
                 </div>
-              </form>
+              </form>}
             </div>
           </div>
         </section>

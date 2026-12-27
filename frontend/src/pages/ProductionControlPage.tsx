@@ -1,3 +1,4 @@
+import { contractFor, FeatureRequestEditor } from './FeatureRequestEditor';
 import { platformFetch } from '../lib/api';
 import {
   useCallback,
@@ -371,6 +372,8 @@ export function ProductionControlPage() {
   const activeFeature = useMemo<FeatureDefinition>(() => {
     return FEATURES.find((feature) => feature.code === activeCode) ?? FEATURES[0];
   }, [activeCode]);
+
+  const nativeContract = contractFor(activeFeature.code);
 
   const filteredRecords = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -1061,7 +1064,14 @@ export function ProductionControlPage() {
 
           {/* Create / Edit Form */}
           {editorMode !== 'closed' && (
-            <form
+            nativeContract ? (
+              <FeatureRequestEditor
+                code={activeFeature.code} endpoint={activeFeature.endpoint}
+                token={apiToken} contract={nativeContract} cancel={closeEditor}
+                record={editingRecordId ? { id: editingRecordId, version: formDraft.expectedVersion } : undefined}
+                refresh={() => loadRecords(activeFeature)}
+              />
+            ) : <form
               onSubmit={(event) => void handleSubmitForm(event)}
               className="rounded-xl p-5 space-y-4"
               style={{
