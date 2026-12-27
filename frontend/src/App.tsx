@@ -35,6 +35,10 @@ import { track, hashId } from './lib/analytics';
 import { offerAnalyticsChoice } from './lib/analytics-invitation';
 import { LEADERBOARD_ENABLED } from './lib/supabase';
 
+function ImporterPage() {
+  return <Batch04ControlPage initialFeature="R38-F19" />;
+}
+
 export default function App() {
   const [setupDone, setSetupDone] = useState(!isTauri());
   const handleSetupReady = useCallback(() => {
@@ -221,6 +225,7 @@ export default function App() {
           <Route path="batch-02-control" element={<Batch02ControlPage />} />
           <Route path="batch-03-control" element={<Batch03ControlPage />} />
           <Route path="batch-04-control" element={<Batch04ControlPage />} />
+          <Route path="importer" element={<ImporterPage />} />
           <Route path="batch-05-control" element={<Batch05ControlPage />} />
           <Route path="batch-06-control" element={<Batch06ControlPage />} />
           <Route path="batch-07-control" element={<Batch07ControlPage />} />
