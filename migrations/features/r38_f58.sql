@@ -37,3 +37,11 @@ CREATE TABLE IF NOT EXISTS jw_f58_breakers (
     blocked_until DOUBLE PRECISION NOT NULL,
     PRIMARY KEY (tenant_id, provider)
 );
+
+CREATE TABLE IF NOT EXISTS jw_f58_probes (
+    tenant_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (tenant_id, provider)
+);

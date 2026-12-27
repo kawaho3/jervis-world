@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import sqlite3
 import time
 import uuid
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from openjarvis.core.batch1._shared import (
     AdaptiveTokenBucketLimiter,
@@ -23,11 +24,16 @@ from openjarvis.core.platform_database import (
 )
 
 EVENT_TYPE_F58 = "com.kestrel.r38.provider_circuit_breaker_auto_failover.v1"
-_FAILOVER_STATUS_CODES = frozenset({429, 500, 502, 503, 504, 529})
+_PROBE_SECONDS = 15
 _ERROR_RATE_THRESHOLD_PCT = 5.0
 _EWMA_TTFT_THRESHOLD_MS = 2000.0
 _EWMA_ALPHA = 0.3
 _ALLOWED_STATUSES = frozenset({"healthy", "failed_over", "archived"})
+
+
+class ProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    provider: str = Field(min_length=1, max_length=64)
 
 
 class ProviderFailoverRequest(BaseModel):
@@ -35,6 +41,7 @@ class ProviderFailoverRequest(BaseModel):
     primary_provider: str = Field(..., min_length=1, max_length=64)
     fallback_provider: str = Field(..., min_length=1, max_length=64)
     observed_ttft_ms: float = Field(..., ge=0.0)
+    probe_token: SecretStr | None = Field(default=None, min_length=43, max_length=43)
     prior_ewma_ttft_ms: float = Field(default=300.0, ge=0.0)
     error_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     http_status_code: int = Field(default=200, ge=100, le=599)
@@ -58,14 +65,54 @@ class ProviderCircuitFailoverRepository:
             return (
                 conn.execute(
                     "SELECT 1 FROM jw_f58_breakers WHERE tenant_id=? "
-                    "AND blocked_until>?",
-                    (tenant_id, time.time()),
+                    "AND blocked_until>0",
+                    (tenant_id,),
                 ).fetchone()
                 is not None
             )
 
+    def claim_probe(self, tenant_id: str, provider: str) -> dict[str, Any]:
+        """Lease one bounded half-open attempt across all workers for this pair."""
+        provider = provider.strip().lower()
+        with self._db.transaction(f"f58:{tenant_id}") as conn:
+            now = time.time()
+            row = conn.execute(
+                "SELECT blocked_until FROM jw_f58_breakers "
+                "WHERE tenant_id=? AND provider=?",
+                (tenant_id, provider),
+            ).fetchone()
+            if not row or not 0 < row["blocked_until"] <= now:
+                raise Batch01ConflictError("Provider is not eligible for a probe")
+            token = secrets.token_urlsafe(32)
+            expiry = now + _PROBE_SECONDS
+            acquired = conn.execute(
+                "INSERT INTO jw_f58_probes (tenant_id,provider,token_hash,expires_at) "
+                "VALUES (?,?,?,?) ON CONFLICT(tenant_id,provider) DO UPDATE SET "
+                "token_hash=excluded.token_hash, expires_at=excluded.expires_at "
+                "WHERE jw_f58_probes.expires_at<=?",
+                (
+                    tenant_id,
+                    provider,
+                    hashlib.sha256(token.encode()).hexdigest(),
+                    expiry,
+                    now,
+                ),
+            )
+            if acquired.rowcount != 1:
+                raise Batch01ConflictError("Probe already in progress")
+            return {"provider": provider, "probe_token": token, "expires_at": expiry}
+
     def _init_schema(self) -> None:
         with self._db.transaction("platform:schema") as conn:
+            conn.execute("""
+CREATE TABLE IF NOT EXISTS jw_f58_probes (
+    tenant_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (tenant_id, provider)
+);
+""")
             conn.execute("""
 CREATE TABLE IF NOT EXISTS jw_f58_breakers (
     tenant_id TEXT NOT NULL,
@@ -181,8 +228,15 @@ CREATE TABLE IF NOT EXISTS jw_f58_breakers (
             "required_context_tokens": payload.required_context_tokens,
             "fallback_context_window": payload.fallback_context_window,
         }
-        payload_json = canonical_json(safe_payload)
-        payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+        probe_hash = None
+        if payload.probe_token is not None:
+            probe_hash = hashlib.sha256(
+                payload.probe_token.get_secret_value().encode()
+            ).hexdigest()
+        request_data = dict(safe_payload)
+        if probe_hash is not None:
+            request_data["probe_hash"] = probe_hash
+        payload_hash = hashlib.sha256(canonical_json(request_data).encode()).hexdigest()
 
         with self._db.transaction(f"f58:{tenant_id}") as conn:
             existing = conn.execute(
@@ -214,13 +268,30 @@ CREATE TABLE IF NOT EXISTS jw_f58_breakers (
                     2,
                 )
             failed = (
-                payload.http_status_code in _FAILOVER_STATUS_CODES
+                payload.http_status_code == 429
+                or payload.http_status_code >= 500
                 or payload.error_rate_pct >= _ERROR_RATE_THRESHOLD_PCT
                 or ewma_ttft_ms > _EWMA_TTFT_THRESHOLD_MS
             )
+            if probe_hash is not None:
+                claimed = conn.execute(
+                    "DELETE FROM jw_f58_probes WHERE tenant_id=? AND provider=? "
+                    "AND token_hash=? AND expires_at>?",
+                    (tenant_id, primary, probe_hash, now),
+                )
+                if claimed.rowcount != 1 or not 0 < until <= now:
+                    raise Batch01ConflictError("Invalid or expired probe")
+                failed = failed or not 200 <= payload.http_status_code < 300
+                if not failed:
+                    until = 0.0
             if failed:
+                conn.execute(
+                    "DELETE FROM jw_f58_probes WHERE tenant_id=? AND provider=?",
+                    (tenant_id, primary),
+                )
                 until = now + 30.0
-            should_failover = until > now
+            # Expiry permits a probe. Only its successful result restores traffic.
+            should_failover = until > 0
             conn.execute(
                 "INSERT INTO jw_f58_breakers (tenant_id,provider,ewma,blocked_until) "
                 "VALUES (?,?,?,?) ON CONFLICT(tenant_id,provider) DO UPDATE SET "

@@ -17,6 +17,7 @@ from openjarvis.core.batch1._shared import (
 )
 from openjarvis.core.batch12.f58_provider_circuit_failover import (
     EVENT_TYPE_F58,
+    ProbeRequest,
     ProviderCircuitFailoverRepository,
     ProviderFailoverRequest,
     ProviderFailoverUpdateRequest,
@@ -95,6 +96,17 @@ def _build_subrouter(prefix: str) -> APIRouter:
             "feature": "R38-F58",
             "failover_sla_ms": 200,
         }
+
+    @sub.post("/breaker/probes", status_code=201)
+    def probe(payload: ProbeRequest, request: Request, response: Response):
+        principal = _authenticate(request, required_role="writer")
+        repo = _repo(request)
+        _enforce_rate_limit(repo, principal.tenant_id)
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return repo.claim_probe(principal.tenant_id, payload.provider)
+        except Batch01ConflictError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
 
     @sub.get("/breaker/state")
     def breaker_state(request: Request) -> dict[str, bool]:
