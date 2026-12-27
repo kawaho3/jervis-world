@@ -93,9 +93,8 @@ class DSPyAgentOptimizer:
             import importlib
 
             dspy = importlib.import_module("dspy")
-        # DiskCache has no published fix for unsafe deserialization. Keep
-        # optimizer responses in memory and never read persistent cache entries.
-        # Missing cache controls fail through optimize() before any model call.
+        # Keep optimizer responses in memory; do not persist trace-derived
+        # data. Missing cache controls fail before any model call.
         dspy.configure_cache(
             enable_disk_cache=False,
             enable_memory_cache=True,

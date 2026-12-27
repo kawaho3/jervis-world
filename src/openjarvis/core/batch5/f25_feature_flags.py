@@ -24,6 +24,10 @@ from openjarvis.core.batch1._shared import (
     SlidingWindowCircuitBreaker,
     canonical_json,
 )
+from openjarvis.core.platform_database import (
+    RepositoryDatabase,
+    database_for,
+)
 
 EVENT_TYPE_F25 = "com.kestrel.r38.r16_feature_flags_controlled_rollout_sdk.v1"
 MAX_EVAL_LATENCY_MS = 2.0
@@ -60,10 +64,24 @@ def evaluate_sticky_bucket(
     force_variant: str | None = None,
 ) -> tuple[float, str, float]:
     """Deterministically bucket a subject using SHA-256 (0.00..99.99)."""
+    if (
+        len(variants) < 2
+        or len(set(variants)) != len(variants)
+        or any(not v.strip() or v.strip() != v for v in variants)
+    ):
+        raise Batch01ValidationError("Require distinct nonblank variant names")
+    if not flag_key.strip() or not subject_key.strip() or not 0 <= rollout_pct <= 100:
+        raise Batch01ValidationError("Invalid flag, subject or percentage")
     t0 = time.perf_counter()
-    digest = hashlib.sha256(
-        f"{tenant_id}:{flag_key}:{subject_key}".encode("utf-8")
-    ).hexdigest()
+    # Preserve existing assignments for ordinary keys. Length ambiguity in
+    # colon-delimited names otherwise aliases two different assignments.
+    parts = (tenant_id, flag_key, subject_key)
+    material = (
+        ":".join(parts)
+        if not any(":" in part for part in parts)
+        else "v2:" + canonical_json(list(parts))
+    )
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
     bucket_value = round((int(digest[:8], 16) % 10_000) / 100.0, 2)
 
     if force_variant is not None:
@@ -86,23 +104,16 @@ def evaluate_sticky_bucket(
 class FeatureFlagRepository:
     """SQLite WAL-backed repository for R38-F25 experiment assignments."""
 
-    def __init__(self, db_path: str) -> None:
-        self._db_path = db_path
+    def __init__(self, db_path: RepositoryDatabase | str) -> None:
+        self._db = database_for(db_path)
         self._lock = threading.RLock()
         self._degraded_tenants: set[str] = set()
         self.circuit_breaker = SlidingWindowCircuitBreaker()
         self.rate_limiter = AdaptiveTokenBucketLimiter()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
-
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._db.transaction("platform:schema") as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jervis_world_experiment_assignments_f25 (
@@ -173,8 +184,7 @@ class FeatureFlagRepository:
         payload_json = canonical_json(payload_dict)
         payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
-        with self._lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._db.transaction(f"f25:{tenant_id}") as conn:
             existing = conn.execute(
                 "SELECT * FROM jervis_world_experiment_assignments_f25 "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
@@ -253,7 +263,7 @@ class FeatureFlagRepository:
 
     def list_by_tenant(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
         safe_limit = max(1, min(limit, 200))
-        with self._lock, self._connect() as conn:
+        with self._db.transaction() as conn:
             rows = conn.execute(
                 "SELECT * FROM jervis_world_experiment_assignments_f25 "
                 "WHERE tenant_id = ? ORDER BY updated_at DESC LIMIT ?",
@@ -262,7 +272,7 @@ class FeatureFlagRepository:
         return [self._row_to_dict(r) for r in rows]
 
     def get_by_id(self, item_id: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._db.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM jervis_world_experiment_assignments_f25 WHERE id = ?",
                 (item_id,),
@@ -282,8 +292,7 @@ class FeatureFlagRepository:
                 f"Invalid status '{payload.status}'. "
                 f"Allowed: {sorted(allowed_statuses)}."
             )
-        with self._lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._db.transaction(f"f25:{tenant_id}") as conn:
             row = conn.execute(
                 "SELECT * FROM jervis_world_experiment_assignments_f25 WHERE id = ?",
                 (item_id,),
@@ -370,8 +379,7 @@ class FeatureFlagRepository:
             return self._row_to_dict(updated)
 
     def delete(self, *, item_id: str, tenant_id: str) -> bool | None:
-        with self._lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._db.transaction(f"f25:{tenant_id}") as conn:
             row = conn.execute(
                 "SELECT tenant_id FROM jervis_world_experiment_assignments_f25 "
                 "WHERE id = ?",

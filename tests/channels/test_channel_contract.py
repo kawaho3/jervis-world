@@ -67,13 +67,20 @@ def test_list_channels_returns_list(channel_entry):
     assert isinstance(result, list)
 
 
-def test_send_no_credentials_returns_false(channel_entry):
+def test_send_without_credentials_matches_channel_contract(channel_entry):
     key, channel_cls = channel_entry
-    if key == "webchat":
-        pytest.skip("WebChatChannel is in-memory and always succeeds")
     ch = channel_cls()
-    result = ch.send("test", "hello")
-    assert result is False
+    result = ch.send("test", "hello", conversation_id="test-conversation")
+    if key == "webchat":
+        assert result is True
+        messages = ch.get_messages()
+        assert [
+            (msg.channel, msg.content, msg.conversation_id) for msg in messages
+        ] == [
+            ("test", "hello", "test-conversation"),
+        ]
+    else:
+        assert result is False
 
 
 def test_on_message_accepts_handler(channel_entry):
