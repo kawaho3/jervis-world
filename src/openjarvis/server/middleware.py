@@ -52,9 +52,11 @@ def create_security_middleware() -> Any:
             )
             # media-src blob: lets the UI play synthesized speech, which arrives
             # as a blob URL; default-src alone refused it.
-            response.headers["Content-Security-Policy"] = (
+            # Endpoints may supply a narrower policy for their response.
+            response.headers.setdefault(
+                "Content-Security-Policy",
                 "default-src 'self' 'unsafe-inline' 'unsafe-eval'; "
-                "media-src 'self' blob:"
+                "media-src 'self' blob:",
             )
             return response
 
