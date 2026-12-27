@@ -128,6 +128,64 @@ class _TenantOutcomes:
         return self.samples
 
 
+class _BalancedSelector:
+    """Load the learner before entering a write transaction.
+
+    Importing the learning package can initialize training dependencies. A
+    worker waiting for those imports must not block schema setup on a peer.
+    Each decision gets a fresh policy so learned state stays tenant-local.
+    """
+
+    def __init__(self) -> None:
+        from openjarvis.learning.routing._utils import classify_query
+        from openjarvis.learning.routing.learned_router import LearnedRouterPolicy
+
+        self.classify_query = classify_query
+        self.policy = LearnedRouterPolicy()
+
+    def select(self, conn: Transaction, tenant_id: str, query: str) -> str | None:
+        """Select from this tenant's recent, explicitly recorded outcomes."""
+        rows = conn.execute(
+            "SELECT query, selected_model, selected_provider, status "
+            f"FROM {ENTITY_F01} "
+            "WHERE tenant_id = ? AND status IN ('COMPLETED', 'DEGRADED') "
+            "AND degraded_fallback_used = 0 ORDER BY updated_at DESC, id DESC LIMIT ?",
+            (tenant_id, _LEARNING_WINDOW),
+        ).fetchall()
+        if not rows:
+            return None
+        category = self.classify_query(query)
+        samples = [
+            _Outcome(
+                str(row["query"]),
+                str(row["selected_model"]),
+                "success" if row["status"] == "COMPLETED" else "failure",
+            )
+            for row in rows
+            if _BALANCED_MODELS.get(row["selected_model"]) == row["selected_provider"]
+            and self.classify_query(row["query"]) == category
+        ]
+        policy = self.policy
+        if len(samples) < policy.min_samples:
+            return None
+
+        # The batch learner requires enough samples per candidate. Discard
+        # candidates with a majority of failed outcomes before ranking.
+        eligible_models = set()
+        for model in _BALANCED_MODELS:
+            outcomes = [sample.outcome for sample in samples if sample.model == model]
+            if len(outcomes) >= policy.min_samples and (
+                outcomes.count("success") * 2 >= len(outcomes)
+            ):
+                eligible_models.add(model)
+        if not eligible_models:
+            return None
+        policy.update(
+            _TenantOutcomes([s for s in samples if s.model in eligible_models])
+        )
+        return policy.policy_map.get(category)
+
+
 class LearnedRouterRepository:
     """Transactional repository for R38-F01 route decisions."""
 
@@ -155,53 +213,6 @@ class LearnedRouterRepository:
                 tenant_id
             )
 
-    def _learned_balanced_model(
-        self, conn: Transaction, tenant_id: str, query: str
-    ) -> str | None:
-        """Select from this tenant's recent, explicitly recorded outcomes."""
-        from openjarvis.learning.routing._utils import classify_query
-        from openjarvis.learning.routing.learned_router import LearnedRouterPolicy
-
-        rows = conn.execute(
-            "SELECT query, selected_model, selected_provider, status "
-            f"FROM {ENTITY_F01} "
-            "WHERE tenant_id = ? AND status IN ('COMPLETED', 'DEGRADED') "
-            "AND degraded_fallback_used = 0 ORDER BY updated_at DESC, id DESC LIMIT ?",
-            (tenant_id, _LEARNING_WINDOW),
-        ).fetchall()
-        if not rows:
-            return None
-        category = classify_query(query)
-        samples = [
-            _Outcome(
-                str(row["query"]),
-                str(row["selected_model"]),
-                "success" if row["status"] == "COMPLETED" else "failure",
-            )
-            for row in rows
-            if _BALANCED_MODELS.get(row["selected_model"]) == row["selected_provider"]
-            and classify_query(row["query"]) == category
-        ]
-        policy = LearnedRouterPolicy()
-        if len(samples) < policy.min_samples:
-            return None
-
-        # The batch learner requires enough samples per candidate. Discard
-        # candidates with a majority of failed outcomes before ranking.
-        eligible_models = set()
-        for model in _BALANCED_MODELS:
-            outcomes = [sample.outcome for sample in samples if sample.model == model]
-            if len(outcomes) >= policy.min_samples and (
-                outcomes.count("success") * 2 >= len(outcomes)
-            ):
-                eligible_models.add(model)
-        if not eligible_models:
-            return None
-        policy.update(
-            _TenantOutcomes([s for s in samples if s.model in eligible_models])
-        )
-        return policy.policy_map.get(category)
-
     def create(
         self,
         *,
@@ -214,6 +225,7 @@ class LearnedRouterRepository:
         payload_dict = payload.model_dump(mode="json")
         payload_json = canonical_json(payload_dict)
         payload_hash = sha256_hex(payload_json)
+        selector = _BalancedSelector() if payload.priority == "balanced" else None
 
         with self._db.transaction(f"f01:{tenant_id}") as conn:
             existing = conn.execute(
@@ -238,10 +250,8 @@ class LearnedRouterRepository:
                 priority=payload.priority,
                 degraded=degraded,
             )
-            if not degraded and payload.priority == "balanced":
-                learned_model = self._learned_balanced_model(
-                    conn, tenant_id, payload.query
-                )
+            if not degraded and selector is not None:
+                learned_model = selector.select(conn, tenant_id, payload.query)
                 if learned_model:
                     provider, model = _BALANCED_MODELS[learned_model], learned_model
             now = time.time()

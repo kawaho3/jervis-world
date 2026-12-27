@@ -141,3 +141,42 @@ def test_orphaned_claim_is_quarantined_without_redelivery(
     exercise_feature(
         1, ROUTE_PREFIX, {"query": "hello"}, {"query": "different"}, inspect=inspect
     )
+
+
+def test_learning_imports_do_not_hold_writer_lock(tmp_path, monkeypatch):
+    """A cold learning package can load optional training dependencies."""
+    import builtins
+    import sqlite3
+    from contextlib import closing
+
+    from openjarvis.core.batch1.f01_learned_router import (
+        LearnedRouterRepository,
+        RouteCreateRequest,
+    )
+
+    path = tmp_path / "cold-router.db"
+    repo = LearnedRouterRepository(path)
+    original = builtins.__import__
+    observed = set()
+
+    def check_lock(name, *args, **kwargs):
+        if name in {
+            "openjarvis.learning.routing._utils",
+            "openjarvis.learning.routing.learned_router",
+        }:
+            # A second process must be able to write during the slow import.
+            with closing(sqlite3.connect(path, timeout=0)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+            observed.add(name)
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", check_lock)
+        row, created = repo.create(
+            tenant_id="tenant",
+            idempotency_key="cold",
+            payload=RouteCreateRequest(query="hello", priority="balanced"),
+        )
+    assert created and row["status"] == "ROUTED"
+    assert "openjarvis.learning.routing.learned_router" in observed
