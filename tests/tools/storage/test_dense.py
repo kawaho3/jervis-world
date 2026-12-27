@@ -7,13 +7,15 @@ observed scores on nomic-embed-text — not guessed upfront — so a
 regression in either the embedder or the chunker will show up as a
 failing assertion rather than a silently bad result.
 
-The tests require Ollama with ``nomic-embed-text`` pulled; they are
-skipped if the server is unreachable.
+The retrieval-quality tests require Ollama with ``nomic-embed-text`` pulled.
+The storage and HTTP contract tests run without a server.
 """
 
 from __future__ import annotations
 
+import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -29,17 +31,18 @@ from openjarvis.tools.storage.embeddings import OllamaEmbedder
 
 _FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "docs"
 _EMBED_MODEL = "nomic-embed-text"
+_TEST_OLLAMA_URL = "JERVIS_TEST_DENSE_OLLAMA_URL"
 
 
 def _ollama_base_url() -> str:
-    """Resolve the Ollama base URL from ``OLLAMA_HOST``.
+    """Resolve the dense tests' Ollama URL, with a test-only CI override.
 
     The project documents ``OLLAMA_HOST`` as a full URL
     (``http://<remote-ip>:11434``), but Ollama's own convention also
     allows bare ``host`` / ``host:port`` forms — accept all three so
     the probe and the embedder under test agree on one endpoint.
     """
-    host = os.environ.get("OLLAMA_HOST", "")
+    host = os.environ.get(_TEST_OLLAMA_URL) or os.environ.get("OLLAMA_HOST", "")
     if not host:
         return "http://localhost:11434"
     if host.startswith(("http://", "https://")):
@@ -104,6 +107,7 @@ class _FakeTagsResponse:
 
 class TestOllamaProbe:
     def test_base_url_accepts_all_documented_forms(self, monkeypatch):
+        monkeypatch.delenv(_TEST_OLLAMA_URL, raising=False)
         cases = {
             "http://remote:11434": "http://remote:11434",
             "http://remote:11434/": "http://remote:11434",
@@ -116,6 +120,15 @@ class TestOllamaProbe:
             assert _ollama_base_url() == expected, raw
         monkeypatch.delenv("OLLAMA_HOST", raising=False)
         assert _ollama_base_url() == "http://localhost:11434"
+
+    def test_ci_override_only_changes_the_dense_test_endpoint(self, monkeypatch):
+        from openjarvis.engine.ollama import OllamaEngine
+
+        monkeypatch.delenv("OLLAMA_HOST", raising=False)
+        monkeypatch.setenv(_TEST_OLLAMA_URL, "http://127.0.0.1:11445/")
+        assert _ollama_base_url() == "http://127.0.0.1:11445"
+        url = OllamaEngine()._client.base_url
+        assert (url.host, url.port) == ("localhost", 11434)
 
     def test_probe_false_when_server_down(self, monkeypatch):
         def _refuse(url, timeout):
@@ -133,6 +146,7 @@ class TestOllamaProbe:
         assert _ollama_up() is False
 
     def test_probe_true_with_tagged_model_on_configured_url(self, monkeypatch):
+        monkeypatch.delenv(_TEST_OLLAMA_URL, raising=False)
         monkeypatch.setenv("OLLAMA_HOST", "http://remote:9999")
         seen = {}
 
@@ -654,28 +668,77 @@ def test_score_distribution_vs_threshold(indexed_backend, capsys):
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def mock_embed_endpoint(monkeypatch):
+    """Run the real Ollama adapter against an in-process HTTP transport."""
+
+    @contextmanager
+    def wire(vectors):
+        requests = []
+
+        def respond(request):
+            assert request.method == "POST"
+            assert str(request.url) == "http://ollama.test/api/embed"
+            payload = json.loads(request.content)
+            assert payload["model"] == _EMBED_MODEL
+            texts = payload["input"]
+            requests.append(texts)
+            return httpx.Response(200, json={"embeddings": vectors(texts)})
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            monkeypatch.setattr(httpx, "post", client.post)
+            yield DenseMemory(OllamaEmbedder(base_url="http://ollama.test")), requests
+
+    return wire
+
+
+@pytest.fixture
+def offline_dense(mock_embed_endpoint):
+    def vectors(texts):
+        return [[3.0, 0.0] if "cat" in t else [0.0, 4.0] for t in texts]
+
+    with mock_embed_endpoint(vectors) as fixture:
+        yield fixture
+
+
 class TestDenseMemoryAPI:
-    @ollama_required
-    def test_store_and_delete(self):
-        backend = _make_backend()
-        doc_id = backend.store("the cat sat on the mat", source="a.txt")
-        assert backend.count() == 1
-        hits = backend.retrieve("where is the cat", top_k=1)
-        assert hits and hits[0].metadata["doc_id"] == doc_id
+    def test_store_and_delete(self, offline_dense):
+        backend, requests = offline_dense
+        cat = "the cat sat on the mat"
+        query = "where is the cat"
+        doc_id = backend.store(cat, source="a.txt", metadata={"page": 2})
+        other_id = backend.store("an unrelated document", source="b.txt")
+        assert backend.count() == 2
+        hits = backend.retrieve(query, top_k=1)
+        assert len(hits) == 1
+        assert hits[0].source == "a.txt"
+        assert hits[0].score == pytest.approx(1.0)
+        assert hits[0].metadata == {"doc_id": doc_id, "page": 2}
+        assert requests == [[cat], ["an unrelated document"], [query]]
         assert backend.delete(doc_id)
-        assert backend.count() == 0
+        assert backend.count() == 1
         assert not backend.delete(doc_id)
+        assert [h.metadata["doc_id"] for h in backend.retrieve(query)] == [other_id]
 
-    @ollama_required
-    def test_empty_retrieve(self):
-        backend = _make_backend()
+    def test_empty_retrieve(self, offline_dense):
+        backend, requests = offline_dense
         assert backend.retrieve("anything", top_k=3) == []
+        assert requests == []
 
-    @ollama_required
-    def test_clear(self):
-        backend = _make_backend()
-        backend.store("foo")
-        backend.store("bar")
+    def test_clear(self, offline_dense):
+        backend, requests = offline_dense
+        backend.store_many(["foo", "bar"])
         backend.clear()
         assert backend.count() == 0
         assert backend.retrieve("foo", top_k=1) == []
+        assert requests == [["foo", "bar"]]
+
+    def test_incomplete_response_leaves_existing_index_intact(
+        self, mock_embed_endpoint
+    ):
+        with mock_embed_endpoint(lambda texts: [[3.0, 0.0]]) as (backend, _):
+            original = backend.store("original")
+            with pytest.raises(RuntimeError, match="1 embedding.*2 inputs"):
+                backend.store_many(["one", "two"])
+            assert backend.count() == 1
+            assert backend.retrieve("original")[0].metadata["doc_id"] == original

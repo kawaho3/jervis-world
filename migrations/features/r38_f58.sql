@@ -29,3 +29,11 @@ CREATE TABLE IF NOT EXISTS jervis_world_provider_failover_f58 (
 
 CREATE INDEX IF NOT EXISTS idx_f58_tenant_provider
     ON jervis_world_provider_failover_f58 (tenant_id, primary_provider, updated_at);
+
+CREATE TABLE IF NOT EXISTS jw_f58_breakers (
+    tenant_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    ewma DOUBLE PRECISION NOT NULL,
+    blocked_until DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (tenant_id, provider)
+);

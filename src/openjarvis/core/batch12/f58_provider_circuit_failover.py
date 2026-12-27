@@ -5,19 +5,21 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-import threading
 import time
 import uuid
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from openjarvis.core.batch1._shared import (
     AdaptiveTokenBucketLimiter,
     Batch01ConflictError,
     Batch01ValidationError,
-    SlidingWindowCircuitBreaker,
     canonical_json,
+)
+from openjarvis.core.platform_database import (
+    RepositoryDatabase,
+    database_for,
 )
 
 EVENT_TYPE_F58 = "com.kestrel.r38.provider_circuit_breaker_auto_failover.v1"
@@ -29,6 +31,7 @@ _ALLOWED_STATUSES = frozenset({"healthy", "failed_over", "archived"})
 
 
 class ProviderFailoverRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     primary_provider: str = Field(..., min_length=1, max_length=64)
     fallback_provider: str = Field(..., min_length=1, max_length=64)
     observed_ttft_ms: float = Field(..., ge=0.0)
@@ -45,23 +48,33 @@ class ProviderFailoverUpdateRequest(BaseModel):
 
 
 class ProviderCircuitFailoverRepository:
-    def __init__(self, db_path: str) -> None:
-        self._db_path = db_path
-        self._lock = threading.RLock()
-        self._degraded_tenants: set[str] = set()
-        self.circuit_breaker = SlidingWindowCircuitBreaker()
+    def __init__(self, db_path: RepositoryDatabase | str) -> None:
+        self._db = database_for(db_path)
         self.rate_limiter = AdaptiveTokenBucketLimiter()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+    def is_degraded(self, tenant_id: str) -> bool:
+        with self._db.transaction() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM jw_f58_breakers WHERE tenant_id=? "
+                    "AND blocked_until>?",
+                    (tenant_id, time.time()),
+                ).fetchone()
+                is not None
+            )
 
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._db.transaction("platform:schema") as conn:
+            conn.execute("""
+CREATE TABLE IF NOT EXISTS jw_f58_breakers (
+    tenant_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    ewma DOUBLE PRECISION NOT NULL,
+    blocked_until DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (tenant_id, provider)
+);
+""")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jervis_world_provider_failover_f58 (
@@ -157,12 +170,6 @@ class ProviderCircuitFailoverRepository:
             + (1.0 - _EWMA_ALPHA) * payload.prior_ewma_ttft_ms,
             2,
         )
-        should_failover = (
-            payload.http_status_code in _FAILOVER_STATUS_CODES
-            or payload.error_rate_pct >= _ERROR_RATE_THRESHOLD_PCT
-            or ewma_ttft_ms > _EWMA_TTFT_THRESHOLD_MS
-        )
-
         safe_payload = {
             "primary_provider": primary,
             "fallback_provider": fallback,
@@ -177,7 +184,7 @@ class ProviderCircuitFailoverRepository:
         payload_json = canonical_json(safe_payload)
         payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
-        with self._lock, self._connect() as conn:
+        with self._db.transaction(f"f58:{tenant_id}") as conn:
             existing = conn.execute(
                 "SELECT * FROM jervis_world_provider_failover_f58 "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
@@ -190,25 +197,53 @@ class ProviderCircuitFailoverRepository:
                     )
                 return self._row_to_dict(existing), False
 
+            # Read the previous observation only after replay detection.
+            # A stale caller-supplied prior must never close a peer's breaker.
+            snapshot = conn.execute(
+                "SELECT ewma, blocked_until FROM jw_f58_breakers "
+                "WHERE tenant_id=? AND provider=?",
+                (tenant_id, primary),
+            ).fetchone()
+            now = time.time()
+            until = 0.0
+            if snapshot is not None:
+                until = float(snapshot["blocked_until"])
+                ewma_ttft_ms = round(
+                    _EWMA_ALPHA * payload.observed_ttft_ms
+                    + (1 - _EWMA_ALPHA) * float(snapshot["ewma"]),
+                    2,
+                )
+            failed = (
+                payload.http_status_code in _FAILOVER_STATUS_CODES
+                or payload.error_rate_pct >= _ERROR_RATE_THRESHOLD_PCT
+                or ewma_ttft_ms > _EWMA_TTFT_THRESHOLD_MS
+            )
+            if failed:
+                until = now + 30.0
+            should_failover = until > now
+            conn.execute(
+                "INSERT INTO jw_f58_breakers (tenant_id,provider,ewma,blocked_until) "
+                "VALUES (?,?,?,?) ON CONFLICT(tenant_id,provider) DO UPDATE SET "
+                "ewma=excluded.ewma, blocked_until=excluded.blocked_until",
+                (tenant_id, primary, ewma_ttft_ms, until if should_failover else 0.0),
+            )
+            safe_payload["ewma_ttft_ms"] = ewma_ttft_ms
+            payload_json = canonical_json(safe_payload)
             switch_start = time.perf_counter()
             if should_failover:
                 breaker_state = "open"
                 failover_triggered = 1
                 active_provider = fallback
                 status = "failed_over"
-                self.circuit_breaker.record_failure(tenant_id)
-                self._degraded_tenants.add(tenant_id)
             else:
                 breaker_state = "closed"
                 failover_triggered = 0
                 active_provider = primary
                 status = "healthy"
-                self.circuit_breaker.record_success(tenant_id)
-                self._degraded_tenants.discard(tenant_id)
             failover_switch_ms = round((time.perf_counter() - switch_start) * 1000.0, 4)
 
             record_id = f"f58_{uuid.uuid4().hex[:16]}"
-            degraded = 1 if self.circuit_breaker.is_open(tenant_id) else 0
+            degraded = int(should_failover)
             audit_checksum = hashlib.sha256(
                 f"{record_id}:{tenant_id}:{primary}:{fallback}:"
                 f"{active_provider}:{breaker_state}:{payload_hash}".encode("utf-8")
@@ -268,7 +303,7 @@ class ProviderCircuitFailoverRepository:
         *,
         tenant_id: str | None = None,
     ) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._db.transaction() as conn:
             if tenant_id is None:
                 row = conn.execute(
                     "SELECT * FROM jervis_world_provider_failover_f58 WHERE id = ?",
@@ -284,7 +319,7 @@ class ProviderCircuitFailoverRepository:
 
     def list_by_tenant(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
         safe_limit = max(1, min(limit, 200))
-        with self._lock, self._connect() as conn:
+        with self._db.transaction() as conn:
             rows = conn.execute(
                 "SELECT * FROM jervis_world_provider_failover_f58 "
                 "WHERE tenant_id = ? ORDER BY updated_at DESC LIMIT ?",
@@ -304,7 +339,7 @@ class ProviderCircuitFailoverRepository:
                 f"Invalid status '{payload.status}'. "
                 f"Allowed: {sorted(_ALLOWED_STATUSES)}."
             )
-        with self._lock, self._connect() as conn:
+        with self._db.transaction(f"f58:{tenant_id}") as conn:
             row = conn.execute(
                 "SELECT * FROM jervis_world_provider_failover_f58 "
                 "WHERE id = ? AND tenant_id = ?",
@@ -344,7 +379,7 @@ class ProviderCircuitFailoverRepository:
             return self._row_to_dict(updated)
 
     def delete(self, *, item_id: str, tenant_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._db.transaction(f"f58:{tenant_id}") as conn:
             cursor = conn.execute(
                 "DELETE FROM jervis_world_provider_failover_f58 "
                 "WHERE id = ? AND tenant_id = ?",

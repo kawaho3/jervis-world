@@ -1,0 +1,12 @@
+{
+  "create": {
+    "primary_provider": "local",
+    "fallback_provider": "backup",
+    "observed_ttft_ms": 200
+  },
+  "update": {
+    "status": "archived"
+  },
+  "instructions": "Record measured provider latency and HTTP status. Archive a record after review.",
+  "method": "PATCH"
+}

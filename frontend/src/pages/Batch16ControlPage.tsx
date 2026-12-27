@@ -1,3 +1,4 @@
+import { platformFetch } from '../lib/api';
 import {
   useCallback,
   useEffect,
@@ -570,7 +571,7 @@ export function Batch16ControlPage() {
     setLoading(true);
     setError(null);
     try {
-      const response = await fetch(activeFeature.endpoint, {
+      const response = await platformFetch(activeFeature.endpoint, {
         method: 'GET',
         headers: buildAuthHeaders(token),
       });
@@ -595,7 +596,7 @@ export function Batch16ControlPage() {
   const runHealthCheck = useCallback(async () => {
     setHealth({ status: 'checking', detail: 'Checking endpoint health...' });
     try {
-      const response = await fetch(`${activeFeature.endpoint}/health`, {
+      const response = await platformFetch(`${activeFeature.endpoint}/health`, {
         method: 'GET',
         headers: buildAuthHeaders(token),
       });
@@ -678,7 +679,7 @@ export function Batch16ControlPage() {
       ? `${activeFeature.endpoint}/${encodeURIComponent(editingId)}`
       : activeFeature.endpoint;
     try {
-      const response = await fetch(url, {
+      const response = await platformFetch(url, {
         method: editingId ? 'PATCH' : 'POST',
         headers: buildAuthHeaders(token, generateIdempotencyKey(activeFeature.code)),
         body: JSON.stringify(body),
@@ -706,7 +707,7 @@ export function Batch16ControlPage() {
     setError(null);
     setNotice(null);
     try {
-      const response = await fetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
+      const response = await platformFetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
         method: 'PATCH',
         headers: buildAuthHeaders(token, generateIdempotencyKey(activeFeature.code)),
         body: JSON.stringify({ status: nextStatus, expected_version: record.version }),
@@ -730,7 +731,7 @@ export function Batch16ControlPage() {
     setError(null);
     setNotice(null);
     try {
-      const response = await fetch(
+      const response = await platformFetch(
         `${activeFeature.endpoint}/${encodeURIComponent(record.id)}?expected_version=${record.version}`,
         {
           method: 'DELETE',
