@@ -357,3 +357,29 @@ describe('tool credentials', () => {
     );
   });
 });
+
+describe('platformFetch', () => {
+  it('sends independent server and tenant keys and preserves request metadata', async () => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ apiUrl: 'https://example.test/gw', apiKey: 'server' }));
+    const { platformFetch } = await freshApi();
+    await platformFetch('/api/v2/jervis_world/test', {
+      headers: new Headers({ Authorization: 'Bearer tenant', 'Idempotency-Key': 'operation' }),
+    });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('https://example.test/gw/api/v2/jervis_world/test');
+    const headers = new Headers(init?.headers);
+    expect(headers.get('Authorization')).toBe('Bearer server');
+    expect(headers.get('X-API-Key')).toBe('tenant');
+    expect(headers.get('Idempotency-Key')).toBe('operation');
+    expect(init?.redirect).toBe('error');
+  });
+
+  it('keeps the direct token on keyless servers and rejects unrelated paths', async () => {
+    const { platformFetch } = await freshApi();
+    await platformFetch('/api/v2/jervis_world/test', { headers: { Authorization: 'Bearer tenant' } });
+    expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('Authorization')).toBe('Bearer tenant');
+    await expect(platformFetch('/api/v2/jervis_world/../other')).rejects.toThrow();
+    await expect(platformFetch('https://other.test/')).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

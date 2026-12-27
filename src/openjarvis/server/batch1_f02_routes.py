@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-import sqlite3
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -20,12 +20,14 @@ from openjarvis.core.batch1.f02_mcp_gateway import (
     MCPToolScanRequest,
     MCPToolScanUpdateRequest,
     ProviderUnavailableError,
+    ReplayConflictError,
     TenantCircuitBreaker,
     UnsafeServerURLError,
     VersionConflictError,
     build_cloudevent,
     build_offline_fallback_scan,
     canonical_json,
+    compute_payload_hash,
     scan_mcp_tool,
     validate_server_url,
 )
@@ -35,6 +37,7 @@ from openjarvis.core.platform_auth import (
     SQLiteAuthRepository,
     resolve_platform_db_path,
 )
+from openjarvis.server.platform_routes import feature_repository
 
 PRIMARY_PREFIX = "/api/v2/jervis_world/centralized-mcp-gateway-tool-scanner"
 ALIAS_PREFIX = "/api/v2/jervis_world/mcp-gateway"
@@ -61,14 +64,15 @@ def _error_response(
 
 
 def _get_repository(request: Request) -> MCPGatewayRepository:
-    """Resolve the SQLite WAL repository from app state or platform DB path."""
-    repo = getattr(request.app.state, "mcp_gateway_repository", None)
-    if isinstance(repo, MCPGatewayRepository):
-        return repo
-    db_path = getattr(request.app.state, "mcp_gateway_db_path", None)
-    if db_path is None:
-        db_path = resolve_platform_db_path()
-    return MCPGatewayRepository(Path(db_path))
+    state = request.app.state
+    path = getattr(state, "mcp_gateway_db_path", None)
+    if (
+        path is not None
+        and not hasattr(state, "platform_database")
+        and not hasattr(state, "mcp_gateway_repository")
+    ):
+        return MCPGatewayRepository(path)
+    return feature_repository(request, "mcp_gateway_repository", MCPGatewayRepository)
 
 
 def _get_breaker(request: Request) -> TenantCircuitBreaker:
@@ -199,6 +203,36 @@ def _format_record_response(
     return response
 
 
+def _persist_scan(
+    request: Request, tenant_id: str, actor_id: str, payload: MCPToolScanRequest
+) -> tuple[dict[str, Any], bool] | JSONResponse:
+    """Keep normal and streaming requests on the same replay contract."""
+    key = request.headers.get("Idempotency-Key", "").strip() or str(uuid.uuid4())
+    if len(key) > 255:
+        return _error_response(400, "Idempotency key exceeds 255 characters")
+    repo = _get_repository(request)
+    try:
+        previous = repo.get_by_idempotency_key(tenant_id, key)
+        if previous is not None:
+            repo.validate_replay(
+                previous, compute_payload_hash(payload.model_dump(by_alias=True))
+            )
+            return previous, True
+        doc = _execute_scan(
+            tenant_id=tenant_id, payload=payload, breaker=_get_breaker(request)
+        )
+        doc["idempotency_key"] = key
+        doc["payload"]["actor_id"] = actor_id
+        doc["payload_json"] = canonical_json(doc["payload"])
+        return repo.create_or_replay(doc)
+    except ReplayConflictError as exc:
+        return _error_response(409, str(exc), code="IDEMPOTENCY_CONFLICT")
+    except UnsafeServerURLError as exc:
+        return _error_response(400, str(exc), code="UNSAFE_SERVER_URL")
+    except ProviderUnavailableError as exc:
+        return _error_response(503, str(exc), code=OFFLINE_FALLBACK_CODE)
+
+
 def _register_routes(target: APIRouter) -> None:
     """Attach all R38-F02 endpoints to the provided prefixed APIRouter."""
 
@@ -240,69 +274,18 @@ def _register_routes(target: APIRouter) -> None:
         except ValidationError as exc:
             return JSONResponse(
                 status_code=422,
-                content={"detail": exc.errors()},
+                content={
+                    "detail": exc.errors(include_context=False, include_input=False)
+                },
                 headers=dict(_NO_STORE_HEADERS),
             )
 
-        repo = _get_repository(request)
-        breaker = _get_breaker(request)
-        idempotency_key = request.headers.get("Idempotency-Key", "").strip() or str(
-            uuid.uuid4()
+        result = await asyncio.to_thread(
+            _persist_scan, request, tenant_id, actor_id, payload
         )
-
-        existing = repo.get_by_idempotency_key(tenant_id, idempotency_key)
-        if existing is not None:
-            event = build_cloudevent(
-                tenant_id=tenant_id,
-                subject=existing["id"],
-                data={
-                    "id": existing["id"],
-                    "tool_name": existing["tool_name"],
-                    "scan_status": existing["scan_status"],
-                    "replayed": True,
-                },
-            )
-            return JSONResponse(
-                status_code=200,
-                content=_format_record_response(existing, event=event, replayed=True),
-            )
-
-        try:
-            scan_doc = _execute_scan(
-                tenant_id=tenant_id,
-                payload=payload,
-                breaker=breaker,
-            )
-        except UnsafeServerURLError as exc:
-            return _error_response(400, str(exc), code="UNSAFE_SERVER_URL")
-        except ProviderUnavailableError as exc:
-            return _error_response(503, str(exc), code=OFFLINE_FALLBACK_CODE)
-
-        scan_doc["idempotency_key"] = idempotency_key
-        scan_doc["payload"]["actor_id"] = actor_id
-        scan_doc["payload_json"] = canonical_json(scan_doc["payload"])
-
-        try:
-            created = repo.create(scan_doc)
-        except sqlite3.IntegrityError:
-            raced = repo.get_by_idempotency_key(tenant_id, idempotency_key)
-            if raced is None:
-                return _error_response(409, "Duplicate idempotency key conflict")
-            event = build_cloudevent(
-                tenant_id=tenant_id,
-                subject=raced["id"],
-                data={
-                    "id": raced["id"],
-                    "tool_name": raced["tool_name"],
-                    "scan_status": raced["scan_status"],
-                    "replayed": True,
-                },
-            )
-            return JSONResponse(
-                status_code=200,
-                content=_format_record_response(raced, event=event, replayed=True),
-            )
-
+        if isinstance(result, JSONResponse):
+            return result
+        created, replayed = result
         event = build_cloudevent(
             tenant_id=tenant_id,
             subject=created["id"],
@@ -310,13 +293,15 @@ def _register_routes(target: APIRouter) -> None:
                 "id": created["id"],
                 "tool_name": created["tool_name"],
                 "scan_status": created["scan_status"],
+                "replayed": replayed,
                 "risk_score": created["risk_score"],
                 "degraded_fallback_used": created["degraded_fallback_used"],
             },
         )
         return JSONResponse(
-            status_code=201,
-            content=_format_record_response(created, event=event, replayed=False),
+            status_code=200 if replayed else 201,
+            content=_format_record_response(created, event=event, replayed=replayed),
+            headers=dict(_NO_STORE_HEADERS),
         )
 
     @target.get("")
@@ -358,37 +343,18 @@ def _register_routes(target: APIRouter) -> None:
         except ValidationError as exc:
             return JSONResponse(
                 status_code=422,
-                content={"detail": exc.errors()},
+                content={
+                    "detail": exc.errors(include_context=False, include_input=False)
+                },
                 headers=dict(_NO_STORE_HEADERS),
             )
 
-        breaker = _get_breaker(request)
-        try:
-            scan_doc = _execute_scan(
-                tenant_id=tenant_id,
-                payload=payload,
-                breaker=breaker,
-            )
-        except UnsafeServerURLError as exc:
-            return _error_response(400, str(exc), code="UNSAFE_SERVER_URL")
-        except ProviderUnavailableError as exc:
-            return _error_response(503, str(exc), code=OFFLINE_FALLBACK_CODE)
-
-        scan_id = str(uuid.uuid4())
-        scan_doc["id"] = scan_id
-        scan_doc["idempotency_key"] = (
-            request.headers.get("Idempotency-Key", "").strip() or f"stream-{scan_id}"
+        result = await asyncio.to_thread(
+            _persist_scan, request, tenant_id, actor_id, payload
         )
-        scan_doc["payload"]["actor_id"] = actor_id
-        scan_doc["payload_json"] = canonical_json(scan_doc["payload"])
-
-        repo = _get_repository(request)
-        try:
-            stored = repo.create(scan_doc)
-        except sqlite3.IntegrityError:
-            stored = repo.get_by_idempotency_key(tenant_id, scan_doc["idempotency_key"])
-            if stored is None:
-                return _error_response(409, "Duplicate idempotency key conflict")
+        if isinstance(result, JSONResponse):
+            return result
+        stored, replayed = result
 
         async def _event_stream() -> AsyncIterator[str]:
             started = build_cloudevent(
@@ -407,7 +373,7 @@ def _register_routes(target: APIRouter) -> None:
                 subject=stored["id"],
                 data={
                     "phase": "completed",
-                    **_format_record_response(stored),
+                    **_format_record_response(stored, replayed=replayed),
                 },
             )
             yield f"data: {json.dumps(completed)}\n\n"
@@ -447,7 +413,9 @@ def _register_routes(target: APIRouter) -> None:
         except ValidationError as exc:
             return JSONResponse(
                 status_code=422,
-                content={"detail": exc.errors()},
+                content={
+                    "detail": exc.errors(include_context=False, include_input=False)
+                },
                 headers=dict(_NO_STORE_HEADERS),
             )
 

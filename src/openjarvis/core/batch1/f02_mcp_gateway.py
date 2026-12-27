@@ -3,7 +3,7 @@
 Provides strict Pydantic v2 request schemas, SSRF URL validation, deterministic
 tool-capability and prompt-injection scanning, a per-tenant sliding-window
 circuit breaker with deterministic offline fallback, CloudEvents 1.0 envelopes,
-and a thread-safe SQLite WAL repository.
+and a transactional SQLite or PostgreSQL repository.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ import hashlib
 import hmac
 import json
 import re
-import sqlite3
 import threading
 import time
 import uuid
@@ -26,6 +25,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from openjarvis.core.platform_database import RepositoryDatabase, database_for
 from openjarvis.security.ssrf import check_ssrf
 
 EVENT_TOPIC = "com.kestrel.r38.centralized_mcp_gateway_tool_scanner.v1"
@@ -217,7 +217,15 @@ def verify_audit_checksum(expected_checksum: str, computed_checksum: str) -> boo
 def validate_server_url(server_url: str) -> str:
     """Validate that server_url uses http/https and passes SSRF checks."""
     cleaned = server_url.strip()
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise UnsafeServerURLError("Invalid server URL or port") from exc
+    if parsed.username is not None or parsed.password is not None or port == 0:
+        raise UnsafeServerURLError(
+            "Credentials and port zero are not allowed in server URLs"
+        )
     if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
         raise UnsafeServerURLError(
             f"Unsupported URL scheme '{parsed.scheme}'; only http/https allowed"
@@ -416,30 +424,20 @@ class TenantCircuitBreaker:
             self._failures.pop(tenant_id, None)
 
 
-class MCPGatewayRepository:
-    """Thread-safe SQLite WAL repository for MCP tool scan records."""
+class ReplayConflictError(RuntimeError):
+    """A previous scan owns the key but has a different request."""
 
-    def __init__(self, db_path: str | Path) -> None:
-        self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
+
+class MCPGatewayRepository:
+    """Persist scans on the configured database, serializing writes per tenant."""
+
+    def __init__(self, db_path: RepositoryDatabase | str | Path) -> None:
+        self._db = database_for(db_path)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            str(self._db_path),
-            timeout=30.0,
-            check_same_thread=False,
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
-
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
+        with self._db.transaction("platform:schema") as conn:
+            conn.executescript(
                 f"""
                 CREATE TABLE IF NOT EXISTS {TABLE_NAME} (
                     id TEXT PRIMARY KEY,
@@ -448,34 +446,62 @@ class MCPGatewayRepository:
                     tool_name TEXT NOT NULL,
                     server_url TEXT NOT NULL,
                     scan_status TEXT NOT NULL,
-                    risk_score REAL NOT NULL,
+                    risk_score DOUBLE PRECISION NOT NULL,
                     status TEXT NOT NULL,
                     version INTEGER NOT NULL DEFAULT 1,
                     payload_json TEXT NOT NULL,
                     payload_hash TEXT NOT NULL,
+                    request_hash TEXT,
                     audit_checksum TEXT NOT NULL,
                     degraded_fallback_used INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    UNIQUE(tenant_id, idempotency_key)
+                    UNIQUE (tenant_id, idempotency_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_{TABLE_NAME}_updated
+                    ON {TABLE_NAME} (tenant_id, updated_at);
+
+                CREATE INDEX IF NOT EXISTS idx_{TABLE_NAME}_created
+                    ON {TABLE_NAME} (tenant_id, created_at DESC, id DESC);
+                """
+            )
+            # The original SQL migration declared numeric timestamps despite
+            # the API writing ISO-8601. Upgrade legacy PostgreSQL rows in UTC.
+            if conn.postgres:
+                columns = {
+                    row["column_name"]: row["data_type"]
+                    for row in conn.execute(
+                        "SELECT column_name, data_type FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = ?",
+                        (TABLE_NAME,),
+                    ).fetchall()
+                }
+                for name in ("created_at", "updated_at"):
+                    if columns[name] == "double precision":
+                        conn.execute(
+                            f"ALTER TABLE {TABLE_NAME} ALTER COLUMN {name} TYPE TEXT "
+                            f"USING to_char(to_timestamp({name}) AT TIME ZONE 'UTC', "
+                            """'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"')"""
+                        )
+            else:
+                columns = {
+                    row["name"]: row["type"]
+                    for row in conn.execute(
+                        f"PRAGMA table_info({TABLE_NAME})"
+                    ).fetchall()
+                }
+            if "request_hash" not in columns:
+                conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN request_hash TEXT")
+                # Only version one is guaranteed to contain the initial schema.
+                conn.execute(
+                    f"UPDATE {TABLE_NAME} SET request_hash=payload_hash WHERE version=1"
                 )
-                """
-            )
-            conn.execute(
-                f"""
-                CREATE INDEX IF NOT EXISTS idx_{TABLE_NAME}_tenant_created
-                ON {TABLE_NAME} (tenant_id, created_at DESC)
-                """
-            )
-            conn.commit()
 
     @staticmethod
-    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_dict(row: Any) -> dict[str, Any]:
         payload_raw = row["payload_json"]
-        try:
-            payload = json.loads(payload_raw)
-        except json.JSONDecodeError:
-            payload = {}
+        payload = json.loads(payload_raw)
         return {
             "id": row["id"],
             "tenant_id": row["tenant_id"],
@@ -489,6 +515,7 @@ class MCPGatewayRepository:
             "payload_json": payload_raw,
             "payload": payload,
             "payload_hash": row["payload_hash"],
+            "request_hash": row["request_hash"],
             "audit_checksum": row["audit_checksum"],
             "degraded_fallback_used": bool(row["degraded_fallback_used"]),
             "created_at": row["created_at"],
@@ -497,12 +524,21 @@ class MCPGatewayRepository:
 
     def health_check(self) -> bool:
         """Verify database reachability."""
-        with self._lock, self._connect() as conn:
+        with self._db.transaction() as conn:
             row = conn.execute("SELECT 1 AS ok").fetchone()
             return bool(row and row["ok"] == 1)
 
     def create(self, record: dict[str, Any]) -> dict[str, Any]:
-        """Insert a new scan record into SQLite WAL storage."""
+        """Create a scan or return the same request's existing record."""
+        return self.create_or_replay(record)[0]
+
+    @staticmethod
+    def validate_replay(existing: dict[str, Any], request_hash: str) -> None:
+        if existing["request_hash"] != request_hash:
+            raise ReplayConflictError("Idempotency key already belongs to another scan")
+
+    def create_or_replay(self, record: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Check and reserve a tenant key atomically across app processes."""
         now = utc_now_iso()
         item_id = record.get("id") or str(uuid.uuid4())
         payload_json = (
@@ -522,33 +558,42 @@ class MCPGatewayRepository:
             int(record.get("version", 1)),
             payload_json,
             record["payload_hash"],
+            record["payload_hash"],
             record["audit_checksum"],
             1 if record.get("degraded_fallback_used") else 0,
             record.get("created_at") or now,
             record.get("updated_at") or now,
         )
-        with self._lock, self._connect() as conn:
+        with self._db.transaction(f"f02:{record['tenant_id']}") as conn:
+            existing = conn.execute(
+                f"SELECT * FROM {TABLE_NAME} "
+                "WHERE tenant_id = ? AND idempotency_key = ?",
+                (record["tenant_id"], record["idempotency_key"]),
+            ).fetchone()
+            if existing is not None:
+                previous = self._row_to_dict(existing)
+                self.validate_replay(previous, record["payload_hash"])
+                return previous, True
             conn.execute(
                 f"""
                 INSERT INTO {TABLE_NAME} (
                     id, tenant_id, idempotency_key, tool_name, server_url,
                     scan_status, risk_score, status, version, payload_json,
-                    payload_hash, audit_checksum, degraded_fallback_used,
+                    payload_hash, request_hash, audit_checksum, degraded_fallback_used,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 params,
             )
-            conn.commit()
             row = conn.execute(
                 f"SELECT * FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (item_id, record["tenant_id"]),
             ).fetchone()
-        return self._row_to_dict(row)
+            return self._row_to_dict(row), False
 
     def get_by_id(self, tenant_id: str, item_id: str) -> dict[str, Any] | None:
         """Retrieve a single record scoped to tenant_id."""
-        with self._lock, self._connect() as conn:
+        with self._db.transaction() as conn:
             row = conn.execute(
                 f"SELECT * FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
@@ -559,7 +604,7 @@ class MCPGatewayRepository:
         self, tenant_id: str, idempotency_key: str
     ) -> dict[str, Any] | None:
         """Retrieve a record by (tenant_id, idempotency_key)."""
-        with self._lock, self._connect() as conn:
+        with self._db.transaction() as conn:
             row = conn.execute(
                 f"""
                 SELECT * FROM {TABLE_NAME}
@@ -575,12 +620,12 @@ class MCPGatewayRepository:
         """List scan records for a tenant ordered newest first."""
         safe_limit = max(1, min(200, int(limit)))
         safe_offset = max(0, int(offset))
-        with self._lock, self._connect() as conn:
+        with self._db.transaction() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM {TABLE_NAME}
                 WHERE tenant_id = ?
-                ORDER BY created_at DESC, rowid DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
                 (tenant_id, safe_limit, safe_offset),
@@ -595,7 +640,7 @@ class MCPGatewayRepository:
         updates: dict[str, Any],
     ) -> dict[str, Any] | None:
         """Update a record using optimistic locking on version."""
-        with self._lock, self._connect() as conn:
+        with self._db.transaction(f"f02:{tenant_id}") as conn:
             current = conn.execute(
                 f"SELECT * FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
@@ -654,21 +699,19 @@ class MCPGatewayRepository:
                     f"Version conflict for item '{item_id}': "
                     f"expected {expected_version}, actual {current['version']}"
                 )
-            conn.commit()
             updated = conn.execute(
                 f"SELECT * FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             ).fetchone()
-        return self._row_to_dict(updated) if updated else None
+            return self._row_to_dict(updated) if updated else None
 
     def delete(self, tenant_id: str, item_id: str) -> bool:
         """Delete a record scoped to tenant_id."""
-        with self._lock, self._connect() as conn:
+        with self._db.transaction(f"f02:{tenant_id}") as conn:
             cursor = conn.execute(
                 f"DELETE FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             )
-            conn.commit()
             return cursor.rowcount > 0
 
 

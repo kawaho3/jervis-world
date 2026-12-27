@@ -1,0 +1,22 @@
+{
+  "create": {
+    "tool_name": "weather",
+    "server_url": "https://mcp.example.com/weather",
+    "schema_json": {
+      "type": "object",
+      "properties": {
+        "city": {
+          "type": "string"
+        }
+      }
+    },
+    "capabilities": [
+      "read_only"
+    ]
+  },
+  "update": {
+    "status": "QUARANTINED"
+  },
+  "method": "PUT",
+  "instructions": "Use a public server URL without credentials. Enter the tool schema and capabilities to scan. Reopen the latest record before changing its status."
+}
