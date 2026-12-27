@@ -9,17 +9,22 @@ CREATE TABLE IF NOT EXISTS jervis_world_core_f03_state_f03 (
     verdict TEXT NOT NULL,
     redacted_text TEXT NOT NULL,
     findings_json TEXT NOT NULL,
-    lamport_clock INTEGER NOT NULL DEFAULT 1,
+    lamport_clock BIGINT NOT NULL DEFAULT 1,
     status TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     payload_json TEXT NOT NULL,
     payload_hash TEXT NOT NULL,
     audit_checksum TEXT NOT NULL,
     degraded_fallback_used INTEGER NOT NULL DEFAULT 0,
-    created_at DOUBLE PRECISION NOT NULL,
-    updated_at DOUBLE PRECISION NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
     UNIQUE (tenant_id, idempotency_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_f03_tenant_updated
     ON jervis_world_core_f03_state_f03 (tenant_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS jervis_world_core_f03_lamport_clocks (
+    tenant_id TEXT PRIMARY KEY,
+    lamport_clock BIGINT NOT NULL
+);

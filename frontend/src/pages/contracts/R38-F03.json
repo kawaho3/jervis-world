@@ -1,0 +1,9 @@
+{
+  "create": {
+    "text": "user@example.org"
+  },
+  "update": {
+    "status": "reviewed"
+  },
+  "instructions": "Inspect inbound text. Sensitive matches are redacted before storage."
+}

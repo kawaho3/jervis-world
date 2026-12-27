@@ -24,8 +24,8 @@ from openjarvis.core.platform_auth import (
     PlatformAuthError,
     PlatformAuthGuard,
     SQLiteAuthRepository,
-    resolve_platform_db_path,
 )
+from openjarvis.server.platform_routes import feature_repository
 
 PRIMARY_PREFIX = "/api/v2/jervis_world/real-time-prompt-injection-dlp-guard"
 ALIAS_PREFIX = "/api/v2/jervis_world/dlp-guard"
@@ -42,13 +42,7 @@ def _error_response(status_code: int, detail: str) -> JSONResponse:
 
 
 def _get_repository(request: Request) -> DLPGuardRepository:
-    repo = getattr(request.app.state, "f03_dlp_repository", None)
-    if isinstance(repo, DLPGuardRepository):
-        return repo
-    db_path = resolve_platform_db_path()
-    repo = DLPGuardRepository(db_path)
-    request.app.state.f03_dlp_repository = repo
-    return repo
+    return feature_repository(request, "f03_dlp_repository", DLPGuardRepository)
 
 
 def _authenticate(request: Request) -> Tuple[Any | None, JSONResponse | None]:
@@ -56,7 +50,9 @@ def _authenticate(request: Request) -> Tuple[Any | None, JSONResponse | None]:
     if guard is None or not isinstance(guard, PlatformAuthGuard):
         return None, _error_response(401, "Authentication guard not configured")
     try:
-        principal = guard.authenticate_request(request)
+        principal = guard.authenticate_request(
+            request, required_role="reader" if request.method == "GET" else "writer"
+        )
     except PlatformAuthError as exc:
         status_code = getattr(exc, "status_code", 401)
         return None, _error_response(int(status_code), str(exc))
@@ -68,13 +64,13 @@ def _authenticate(request: Request) -> Tuple[Any | None, JSONResponse | None]:
 def _derive_idempotency_key(request: Request, body: DLPInspectRequest) -> str:
     raw = request.headers.get("idempotency-key", "").strip()
     if raw:
-        return raw[:256]
+        return raw
     return f"auto-{sha256_hex(f'{body.direction}:{body.policy_mode}:{body.text}')}"
 
 
 def _build_route_handlers(sub_router: APIRouter) -> None:
     @sub_router.get("/health")
-    async def health() -> Dict[str, Any]:
+    def health() -> Dict[str, Any]:
         return {
             "status": "ok",
             "feature": "R38-F03",
@@ -83,7 +79,7 @@ def _build_route_handlers(sub_router: APIRouter) -> None:
         }
 
     @sub_router.post("")
-    async def inspect_payload(
+    def inspect_payload(
         body: DLPInspectRequest,
         request: Request,
     ) -> JSONResponse:
@@ -96,17 +92,22 @@ def _build_route_handlers(sub_router: APIRouter) -> None:
         scan_result = scan_content(
             body.text,
             direction=body.direction,
-            redact=body.redact,
+            redact=True,
             policy_mode=body.policy_mode,
         )
-        record, created = repo.create(
-            tenant_id=principal.tenant_id,
-            idempotency_key=idempotency_key,
-            direction=body.direction,
-            scan_result=scan_result,
-            payload=body.model_dump(mode="json"),
-            status="blocked" if scan_result.verdict == "BLOCK" else "completed",
-        )
+        if len(idempotency_key) > 256:
+            return _error_response(400, "Idempotency key exceeds 256 characters")
+        try:
+            record, created = repo.create(
+                tenant_id=principal.tenant_id,
+                idempotency_key=idempotency_key,
+                direction=body.direction,
+                scan_result=scan_result,
+                payload=body.model_dump(mode="json"),
+                status="blocked" if scan_result.verdict == "BLOCK" else "completed",
+            )
+        except VersionConflictError as exc:
+            return _error_response(409, str(exc))
         event = build_cloudevent(
             tenant_id=principal.tenant_id,
             subject=record["id"],
@@ -128,7 +129,7 @@ def _build_route_handlers(sub_router: APIRouter) -> None:
         )
 
     @sub_router.get("")
-    async def list_inspections(
+    def list_inspections(
         request: Request,
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
@@ -149,7 +150,7 @@ def _build_route_handlers(sub_router: APIRouter) -> None:
         )
 
     @sub_router.post("/stream")
-    async def stream_inspection(
+    def stream_inspection(
         body: DLPInspectRequest,
         request: Request,
     ) -> Any:
@@ -164,17 +165,22 @@ def _build_route_handlers(sub_router: APIRouter) -> None:
         scan_result = scan_content(
             body.text,
             direction=body.direction,
-            redact=body.redact,
+            redact=True,
             policy_mode=body.policy_mode,
         )
-        record, _ = repo.create(
-            tenant_id=principal.tenant_id,
-            idempotency_key=idempotency_key[:256],
-            direction=body.direction,
-            scan_result=scan_result,
-            payload=body.model_dump(mode="json"),
-            status="blocked" if scan_result.verdict == "BLOCK" else "completed",
-        )
+        if len(idempotency_key) > 256:
+            return _error_response(400, "Idempotency key exceeds 256 characters")
+        try:
+            record, _ = repo.create(
+                tenant_id=principal.tenant_id,
+                idempotency_key=idempotency_key,
+                direction=body.direction,
+                scan_result=scan_result,
+                payload=body.model_dump(mode="json"),
+                status="blocked" if scan_result.verdict == "BLOCK" else "completed",
+            )
+        except VersionConflictError as exc:
+            return _error_response(409, str(exc))
         event = build_cloudevent(
             tenant_id=principal.tenant_id,
             subject=record["id"],
@@ -197,7 +203,7 @@ def _build_route_handlers(sub_router: APIRouter) -> None:
         )
 
     @sub_router.get("/{item_id}")
-    async def get_inspection(item_id: str, request: Request) -> JSONResponse:
+    def get_inspection(item_id: str, request: Request) -> JSONResponse:
         principal, err = _authenticate(request)
         if err is not None:
             return err
@@ -209,7 +215,7 @@ def _build_route_handlers(sub_router: APIRouter) -> None:
         return JSONResponse(status_code=200, content={"record": record})
 
     @sub_router.put("/{item_id}")
-    async def update_inspection(
+    def update_inspection(
         item_id: str,
         body: DLPInspectUpdateRequest,
         request: Request,
@@ -250,7 +256,7 @@ def _build_route_handlers(sub_router: APIRouter) -> None:
         )
 
     @sub_router.delete("/{item_id}")
-    async def delete_inspection(item_id: str, request: Request) -> JSONResponse:
+    def delete_inspection(item_id: str, request: Request) -> JSONResponse:
         principal, err = _authenticate(request)
         if err is not None:
             return err

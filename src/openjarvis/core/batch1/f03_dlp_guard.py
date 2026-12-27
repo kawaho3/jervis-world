@@ -15,6 +15,12 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from openjarvis.core.platform_database import (
+    RepositoryDatabase,
+    Transaction,
+    database_for,
+)
+
 EVENT_TOPIC = "com.kestrel.r38.real_time_prompt_injection_dlp_guard.v1"
 EVENT_SOURCE = "openjarvis://core/batch1/f03-dlp-guard"
 TABLE_NAME = "jervis_world_core_f03_state_f03"
@@ -374,20 +380,26 @@ def build_cloudevent(
 
 
 def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    # Legacy rows may contain the unfiltered request in payload_json.
+    payload = json.loads(row["payload_json"])
+    safe_text = row["redacted_text"]
+    if payload.get("redact") is False:
+        safe_text = scan_content(safe_text, direction=row["direction"]).redacted_text
+    payload["text"] = safe_text
     return {
         "id": row["id"],
         "tenant_id": row["tenant_id"],
         "idempotency_key": row["idempotency_key"],
         "direction": row["direction"],
         "verdict": row["verdict"],
-        "redacted_text": row["redacted_text"],
+        "redacted_text": safe_text,
         "findings": json.loads(row["findings_json"]),
         "findings_json": row["findings_json"],
         "lamport_clock": row["lamport_clock"],
         "status": row["status"],
         "version": row["version"],
-        "payload": json.loads(row["payload_json"]),
-        "payload_json": row["payload_json"],
+        "payload": payload,
+        "payload_json": canonical_json(payload),
         "payload_hash": row["payload_hash"],
         "audit_checksum": row["audit_checksum"],
         "degraded_fallback_used": bool(row["degraded_fallback_used"]),
@@ -397,25 +409,17 @@ def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
 
 
 class DLPGuardRepository:
-    """Thread-safe SQLite WAL repository for R38-F03 DLP inspection state."""
+    """Transactional repository for R38-F03 DLP inspection state."""
 
-    def __init__(self, db_path: str | Path) -> None:
-        self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: RepositoryDatabase | str | Path) -> None:
+        self._db = database_for(db_path)
+        self._owned = self._db is not db_path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            check_same_thread=False,
-        )
-        self._conn.row_factory = sqlite3.Row
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._conn.execute("PRAGMA busy_timeout=5000;")
-            self._init_schema()
+        with self._db.transaction("platform:schema") as conn:
+            self._init_schema(conn)
 
-    def _init_schema(self) -> None:
-        self._conn.execute(
+    def _init_schema(self, conn: Transaction) -> None:
+        conn.execute(
             f"""
             CREATE TABLE IF NOT EXISTS {TABLE_NAME} (
                 id TEXT PRIMARY KEY,
@@ -425,7 +429,7 @@ class DLPGuardRepository:
                 verdict TEXT NOT NULL,
                 redacted_text TEXT NOT NULL,
                 findings_json TEXT NOT NULL,
-                lamport_clock INTEGER NOT NULL,
+                lamport_clock BIGINT NOT NULL,
                 status TEXT NOT NULL,
                 version INTEGER NOT NULL,
                 payload_json TEXT NOT NULL,
@@ -438,29 +442,28 @@ class DLPGuardRepository:
             )
             """
         )
-        self._conn.execute(
+        conn.execute(
             f"""
             CREATE TABLE IF NOT EXISTS {CLOCK_TABLE_NAME} (
                 tenant_id TEXT PRIMARY KEY,
-                lamport_clock INTEGER NOT NULL
+                lamport_clock BIGINT NOT NULL
             )
             """
         )
-        self._conn.execute(
+        conn.execute(
             f"""
             CREATE INDEX IF NOT EXISTS idx_{TABLE_NAME}_tenant_clock
             ON {TABLE_NAME} (tenant_id, lamport_clock DESC)
             """
         )
-        self._conn.commit()
 
-    def _next_lamport_clock_unlocked(self, tenant_id: str) -> int:
-        row = self._conn.execute(
+    def _next_lamport_clock_unlocked(self, conn: Transaction, tenant_id: str) -> int:
+        row = conn.execute(
             f"SELECT lamport_clock FROM {CLOCK_TABLE_NAME} WHERE tenant_id = ?",
             (tenant_id,),
         ).fetchone()
         next_clock = (int(row["lamport_clock"]) + 1) if row is not None else 1
-        self._conn.execute(
+        conn.execute(
             f"""
             INSERT INTO {CLOCK_TABLE_NAME} (tenant_id, lamport_clock)
             VALUES (?, ?)
@@ -472,9 +475,8 @@ class DLPGuardRepository:
 
     def next_lamport_clock(self, tenant_id: str) -> int:
         """Atomically advance and return the monotonic per-tenant Lamport clock."""
-        with self._lock:
-            clock = self._next_lamport_clock_unlocked(tenant_id)
-            self._conn.commit()
+        with self._db.transaction(f"f03:{tenant_id}") as conn:
+            clock = self._next_lamport_clock_unlocked(conn, tenant_id)
             return clock
 
     def create(
@@ -492,8 +494,8 @@ class DLPGuardRepository:
 
         Returns (record, created) where created is False if an existing row matched.
         """
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f03:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"""
                 SELECT * FROM {TABLE_NAME}
                 WHERE tenant_id = ? AND idempotency_key = ?
@@ -501,14 +503,34 @@ class DLPGuardRepository:
                 (tenant_id, idempotency_key),
             ).fetchone()
             if existing is not None:
+                original = json.loads(existing["payload_json"])
+                original.pop("text", None)
+                options = {k: v for k, v in payload.items() if k != "text"}
+                if (
+                    existing["payload_hash"] != scan_result.payload_hash
+                    or existing["direction"] != direction
+                    or original != options
+                ):
+                    raise VersionConflictError(
+                        "Idempotency key reused for another inspection"
+                    )
                 return _row_to_dict(existing), False
 
             now = utc_now_iso()
             record_id = item_id or str(uuid.uuid4())
-            clock = self._next_lamport_clock_unlocked(tenant_id)
+            clock = self._next_lamport_clock_unlocked(conn, tenant_id)
             findings_json = canonical_json(scan_result.findings)
-            payload_json = canonical_json(payload)
-            self._conn.execute(
+            if not payload.get("redact", True):
+                scan_result = scan_content(
+                    payload["text"],
+                    direction=direction,
+                    policy_mode=payload.get("policy_mode", "strict"),
+                )
+                findings_json = canonical_json(scan_result.findings)
+            payload_json = canonical_json(
+                {**payload, "text": scan_result.redacted_text}
+            )
+            conn.execute(
                 f"""
                 INSERT INTO {TABLE_NAME} (
                     id, tenant_id, idempotency_key, direction, verdict,
@@ -536,8 +558,7 @@ class DLPGuardRepository:
                     now,
                 ),
             )
-            self._conn.commit()
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (record_id, tenant_id),
             ).fetchone()
@@ -545,8 +566,8 @@ class DLPGuardRepository:
 
     def get_by_id(self, tenant_id: str, item_id: str) -> Optional[Dict[str, Any]]:
         """Fetch a single tenant-scoped record by ID."""
-        with self._lock:
-            row = self._conn.execute(
+        with self._db.transaction() as conn:
+            row = conn.execute(
                 f"SELECT * FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             ).fetchone()
@@ -556,8 +577,8 @@ class DLPGuardRepository:
         self, tenant_id: str, idempotency_key: str
     ) -> Optional[Dict[str, Any]]:
         """Fetch a single tenant-scoped record by idempotency key."""
-        with self._lock:
-            row = self._conn.execute(
+        with self._db.transaction() as conn:
+            row = conn.execute(
                 f"""
                 SELECT * FROM {TABLE_NAME}
                 WHERE tenant_id = ? AND idempotency_key = ?
@@ -572,8 +593,8 @@ class DLPGuardRepository:
         """List records for a tenant ordered by descending Lamport clock."""
         safe_limit = max(1, min(limit, 200))
         safe_offset = max(0, offset)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._db.transaction() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT * FROM {TABLE_NAME}
                 WHERE tenant_id = ?
@@ -594,8 +615,8 @@ class DLPGuardRepository:
         verdict: Optional[Verdict] = None,
     ) -> Optional[Dict[str, Any]]:
         """Update record status and optional verdict using optimistic locking."""
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f03:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             ).fetchone()
@@ -611,7 +632,7 @@ class DLPGuardRepository:
 
             new_verdict = verdict if verdict is not None else existing["verdict"]
             new_version = current_version + 1
-            new_clock = self._next_lamport_clock_unlocked(tenant_id)
+            new_clock = self._next_lamport_clock_unlocked(conn, tenant_id)
             now = utc_now_iso()
             payload = json.loads(existing["payload_json"])
             findings = json.loads(existing["findings_json"])
@@ -624,7 +645,7 @@ class DLPGuardRepository:
                 redacted_text=existing["redacted_text"],
                 findings=findings,
             )
-            cursor = self._conn.execute(
+            cursor = conn.execute(
                 f"""
                 UPDATE {TABLE_NAME}
                 SET status = ?,
@@ -649,8 +670,7 @@ class DLPGuardRepository:
             )
             if cursor.rowcount == 0:
                 raise VersionConflictError(f"Concurrent version conflict for {item_id}")
-            self._conn.commit()
-            updated = self._conn.execute(
+            updated = conn.execute(
                 f"SELECT * FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             ).fetchone()
@@ -658,18 +678,17 @@ class DLPGuardRepository:
 
     def delete(self, tenant_id: str, item_id: str) -> bool:
         """Delete a tenant-scoped record. Returns True if a row was deleted."""
-        with self._lock:
-            cursor = self._conn.execute(
+        with self._db.transaction(f"f03:{tenant_id}") as conn:
+            cursor = conn.execute(
                 f"DELETE FROM {TABLE_NAME} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             )
-            self._conn.commit()
             return cursor.rowcount > 0
 
     def close(self) -> None:
-        """Close the underlying SQLite connection."""
-        with self._lock:
-            self._conn.close()
+        """Release the pool only when owned by this repository."""
+        if self._owned:
+            self._db.close()
 
 
 __all__ = [
