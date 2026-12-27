@@ -1,3 +1,5 @@
+import { contractFor, FeatureRequestEditor } from './FeatureRequestEditor';
+import { platformFetch } from '../lib/api';
 import {
   useCallback,
   useEffect,
@@ -404,6 +406,8 @@ export function Batch03ControlPage() {
 
   const activeFeature = FEATURES[activeIndex] ?? FEATURES[0];
 
+  const nativeContract = contractFor(activeFeature.code);
+
   const buildHeaders = useCallback(
     (options?: { includeJson?: boolean; idempotencyKey?: string }): Headers => {
       const headers = new Headers();
@@ -431,7 +435,7 @@ export function Batch03ControlPage() {
     async (feature: FeatureDefinition) => {
       setHealth({ status: 'checking', detail: 'Checking endpoint health...' });
       try {
-        const response = await fetch(`${feature.endpoint}/health`, {
+        const response = await platformFetch(`${feature.endpoint}/health`, {
           method: 'GET',
           headers: buildHeaders(),
         });
@@ -489,7 +493,7 @@ export function Batch03ControlPage() {
       setIsLoadingList(true);
       setErrorState(null);
       try {
-        const response = await fetch(feature.endpoint, {
+        const response = await platformFetch(feature.endpoint, {
           method: 'GET',
           headers: buildHeaders(),
         });
@@ -522,7 +526,7 @@ export function Batch03ControlPage() {
       setErrorState(null);
       setStatusNotice(null);
       try {
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(recordId)}`,
           {
             method: 'GET',
@@ -684,7 +688,7 @@ export function Batch03ControlPage() {
               config: parsedConfig,
             };
 
-        const response = await fetch(url, {
+        const response = await platformFetch(url, {
           method,
           headers: buildHeaders({ includeJson: true, idempotencyKey }),
           body: JSON.stringify(body),
@@ -726,7 +730,7 @@ export function Batch03ControlPage() {
       setStatusNotice(null);
       try {
         const idempotencyKey = generateIdempotencyKey(activeFeature.code);
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(record.id)}`,
           {
             method: 'DELETE',
@@ -1202,7 +1206,15 @@ export function Batch03ControlPage() {
             </div>
 
             <div className="lg:col-span-5">
-              <form
+              {nativeContract ? (
+                <FeatureRequestEditor
+                  code={activeFeature.code} endpoint={activeFeature.endpoint}
+                  token={bearerToken} contract={nativeContract}
+                  record={editingRecord ?? undefined}
+                  cancel={editingRecord ? startCreate : undefined}
+                  refresh={() => fetchRecords(activeFeature)}
+                />
+              ) : <form
                 onSubmit={(e) => void handleSubmit(e)}
                 className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5"
                 aria-label={
@@ -1414,7 +1426,7 @@ export function Batch03ControlPage() {
                     <span>{editingRecord ? 'Save Changes' : 'Create Record'}</span>
                   </button>
                 </div>
-              </form>
+              </form>}
             </div>
           </div>
         </section>

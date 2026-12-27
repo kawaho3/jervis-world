@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
+import time
+from contextlib import aclosing
 from typing import Any, AsyncIterator
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.batch1._shared import (
@@ -22,6 +25,7 @@ from openjarvis.core.batch2.f07_openai_proxy import (
     OpenAIProxyRepository,
     OpenAIProxyUpdateRequest,
     build_openai_completion_response,
+    parse_or_generate_trace_context,
 )
 from openjarvis.core.platform_auth import (
     AuthPrincipal,
@@ -30,6 +34,8 @@ from openjarvis.core.platform_auth import (
     SQLiteAuthRepository,
     resolve_platform_db_path,
 )
+from openjarvis.core.types import Message, Role
+from openjarvis.server.platform_routes import feature_repository
 
 ROUTE_PREFIX = "/api/v2/jervis_world/openai-compatible-proxy-otel-tracing"
 ALIAS_PREFIX = "/api/v2/jervis_world/openai-proxy"
@@ -56,16 +62,7 @@ def _auth_guard(request: Request) -> PlatformAuthGuard:
 
 
 def _repo(request: Request) -> OpenAIProxyRepository:
-    repo = getattr(request.app.state, "batch2_f07_repo", None)
-    if repo is not None:
-        return repo
-    db_path = (
-        getattr(request.app.state, "platform_db_path", None)
-        or resolve_platform_db_path()
-    )
-    repo = OpenAIProxyRepository(db_path)
-    request.app.state.batch2_f07_repo = repo
-    return repo
+    return feature_repository(request, "batch2_f07_repo", OpenAIProxyRepository)
 
 
 def _authenticate(request: Request, required_role: str = "reader") -> AuthPrincipal:
@@ -106,8 +103,130 @@ def _create_record(
         ) from exc
 
 
+class LiveCompletion(OpenAIProxyCreateRequest):
+    """Text-only completions through the server's bound inference engine."""
+
+    stream: bool = False
+
+
+async def _provider_events(engine, payload, messages, identifier):
+    stream = engine.stream_full(
+        messages,
+        model=payload.model,
+        temperature=payload.temperature,
+        max_tokens=payload.max_tokens,
+    )
+    async with aclosing(stream):
+        async for chunk in stream:
+            delta = {}
+            if chunk.content is not None:
+                delta["content"] = chunk.content
+            if chunk.tool_calls:
+                delta["tool_calls"] = chunk.tool_calls
+            if chunk.finish_reason == "error":
+                raise RuntimeError("Provider failure")
+            data = {
+                "id": identifier,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": payload.model,
+                "choices": [
+                    {"index": 0, "delta": delta, "finish_reason": chunk.finish_reason}
+                ],
+            }
+            if chunk.usage is not None:
+                data["usage"] = chunk.usage
+            yield data
+
+
 def _build_subrouter(prefix: str) -> APIRouter:
     sub = APIRouter(prefix=prefix, tags=["batch2-f07-openai-proxy"])
+
+    @sub.post("/chat/completions")
+    async def live_completion(payload: LiveCompletion, request: Request):
+        await asyncio.to_thread(_authenticate, request, "writer")
+        engine = getattr(request.app.state, "engine", None)
+        if engine is None:
+            raise HTTPException(503, "No configured inference engine")
+        if payload.model != getattr(request.app.state, "model", None):
+            raise HTTPException(400, "Model is not enabled")
+        if (
+            len(payload.messages) > 128
+            or sum(len(m.get("content", "")) for m in payload.messages) > 131072
+        ):
+            raise HTTPException(413, "Message limit exceeded")
+        messages = []
+        for msg in payload.messages:
+            if set(msg) != {"content", "role"} or msg["role"] not in {
+                "user",
+                "assistant",
+                "system",
+            }:
+                raise HTTPException(422, "Expected a role and text content")
+            messages.append(Message(role=Role(msg["role"]), content=msg["content"]))
+        identifier = f"chatcmpl-{uuid4().hex}"
+        try:
+            _, _, trace = parse_or_generate_trace_context(
+                payload.traceparent or request.headers.get("traceparent"),
+                seed=identifier,
+            )
+        except Batch01ValidationError as exc:
+            raise HTTPException(400, "Invalid traceparent") from exc
+        headers = {"Cache-Control": "no-store", "traceparent": trace}
+        if not payload.stream:
+            try:
+                result = await asyncio.to_thread(
+                    engine.generate,
+                    messages,
+                    model=payload.model,
+                    temperature=payload.temperature,
+                    max_tokens=payload.max_tokens,
+                )
+            except Exception as exc:
+                raise HTTPException(502, "Provider failed") from exc
+            if result.get("finish_reason") == "error" or not isinstance(
+                result.get("content"), str
+            ):
+                raise HTTPException(502, "Invalid provider response")
+            body = {
+                "id": identifier,
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": payload.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": result["content"]},
+                        "finish_reason": result.get("finish_reason", "stop"),
+                    }
+                ],
+                "usage": result.get("usage", {}),
+            }
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(body, headers=headers)
+
+        async def events():
+            finished = False
+            try:
+                async with aclosing(
+                    _provider_events(engine, payload, messages, identifier)
+                ) as upstream:
+                    async for data in upstream:
+                        if await request.is_disconnected():
+                            return
+                        finished = finished or bool(data["choices"][0]["finish_reason"])
+                        yield f"data: {json.dumps(data)}\n\n"
+                if not finished:
+                    raise RuntimeError("Incomplete upstream stream")
+            except Exception:
+                yield 'data: {"error":{"message":"Provider stream interrupted"}}\n\n'
+                return
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            events(), media_type="text/event-stream", headers=headers
+        )
 
     @sub.get("/health")
     def health(request: Request) -> dict[str, Any]:
@@ -119,7 +238,9 @@ def _build_subrouter(prefix: str) -> APIRouter:
         }
 
     @sub.get("")
-    def list_items(request: Request, limit: int = 50) -> dict[str, Any]:
+    def list_items(
+        request: Request, limit: int = Query(50, ge=1, le=200)
+    ) -> dict[str, Any]:
         principal = _authenticate(request, required_role="reader")
         items = _repo(request).list_by_tenant(principal.tenant_id, limit=limit)
         return {"items": items, "count": len(items)}
@@ -163,6 +284,7 @@ def _build_subrouter(prefix: str) -> APIRouter:
             "created": created,
             "item": record,
             "completion": completion,
+            "execution_mode": "trace_preview",
             "event": envelope,
         }
 

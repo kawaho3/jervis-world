@@ -60,6 +60,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     {"detail": "Invalid API key"},
                     status_code=401,
                 )
+            request.state.server_key_verified = True
         return await call_next(request)
 
     @staticmethod
