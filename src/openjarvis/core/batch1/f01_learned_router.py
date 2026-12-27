@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import hmac
-import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -21,7 +18,12 @@ from openjarvis.core.batch1._shared import (
     SlidingWindowCircuitBreaker,
     canonical_json,
 )
-from openjarvis.core.platform_auth import resolve_platform_db_path, sha256_hex
+from openjarvis.core.platform_auth import sha256_hex
+from openjarvis.core.platform_database import (
+    RepositoryDatabase,
+    Transaction,
+    database_for,
+)
 
 EVENT_TYPE_F01 = "com.kestrel.r38.learned_multi_provider_ai_model_router.v1"
 ENTITY_F01 = "jervis_world_core_f01_state_f01"
@@ -57,6 +59,14 @@ CREATE TABLE IF NOT EXISTS {ENTITY_F01} (
 );
 CREATE INDEX IF NOT EXISTS idx_f01_tenant_updated
     ON {ENTITY_F01} (tenant_id, updated_at);
+CREATE TABLE IF NOT EXISTS jw_f01_dispatches (
+    tenant_id TEXT NOT NULL,
+    route_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    elapsed_ms DOUBLE PRECISION,
+    PRIMARY KEY (tenant_id, route_id)
+);
+
 """
 
 
@@ -119,35 +129,18 @@ class _TenantOutcomes:
 
 
 class LearnedRouterRepository:
-    """Thread-safe SQLite WAL repository for R38-F01 route decisions."""
+    """Transactional repository for R38-F01 route decisions."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
-        self._db_path = resolve_platform_db_path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: RepositoryDatabase | Path | str | None = None) -> None:
+        self._db = database_for(db_path)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            check_same_thread=False,
-            timeout=30.0,
-        )
-        self._conn.row_factory = sqlite3.Row
         self.breaker = SlidingWindowCircuitBreaker(
             failure_threshold=5,
             window_seconds=30.0,
         )
         self._degraded_tenants: set[str] = set()
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.executescript(_SCHEMA_SQL)
-            self._conn.commit()
-
-    @contextmanager
-    def _write_transaction(self) -> Iterator[None]:
-        # The Python lock protects this connection; SQLite serializes the
-        # read/modify/write sequence across independent workers.
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            yield
+        with self._db.transaction("platform:schema") as conn:
+            conn.executescript(_SCHEMA_SQL)
 
     def set_tenant_degraded(self, tenant_id: str, degraded: bool) -> None:
         with self._lock:
@@ -162,12 +155,14 @@ class LearnedRouterRepository:
                 tenant_id
             )
 
-    def _learned_balanced_model(self, tenant_id: str, query: str) -> str | None:
+    def _learned_balanced_model(
+        self, conn: Transaction, tenant_id: str, query: str
+    ) -> str | None:
         """Select from this tenant's recent, explicitly recorded outcomes."""
         from openjarvis.learning.routing._utils import classify_query
         from openjarvis.learning.routing.learned_router import LearnedRouterPolicy
 
-        rows = self._conn.execute(
+        rows = conn.execute(
             "SELECT query, selected_model, selected_provider, status "
             f"FROM {ENTITY_F01} "
             "WHERE tenant_id = ? AND status IN ('COMPLETED', 'DEGRADED') "
@@ -220,8 +215,8 @@ class LearnedRouterRepository:
         payload_json = canonical_json(payload_dict)
         payload_hash = sha256_hex(payload_json)
 
-        with self._write_transaction():
-            existing = self._conn.execute(
+        with self._db.transaction(f"f01:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F01} "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
                 (tenant_id, idempotency_key),
@@ -244,7 +239,9 @@ class LearnedRouterRepository:
                 degraded=degraded,
             )
             if not degraded and payload.priority == "balanced":
-                learned_model = self._learned_balanced_model(tenant_id, payload.query)
+                learned_model = self._learned_balanced_model(
+                    conn, tenant_id, payload.query
+                )
                 if learned_model:
                     provider, model = _BALANCED_MODELS[learned_model], learned_model
             now = time.time()
@@ -253,7 +250,7 @@ class LearnedRouterRepository:
             checksum = sha256_hex(
                 f"{rec_id}:{tenant_id}:{payload_hash}:{provider}:{model}:1"
             )
-            self._conn.execute(
+            conn.execute(
                 f"""
                 INSERT INTO {ENTITY_F01}
                     (id, tenant_id, idempotency_key, query,
@@ -280,23 +277,23 @@ class LearnedRouterRepository:
                     now,
                 ),
             )
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F01} WHERE id = ?",
                 (rec_id,),
             ).fetchone()
             return dict(row), True
 
     def get_by_id(self, item_id: str) -> Optional[dict[str, Any]]:
-        with self._lock:
-            row = self._conn.execute(
+        with self._db.transaction() as conn:
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F01} WHERE id = ?",
                 (item_id,),
             ).fetchone()
             return dict(row) if row is not None else None
 
     def list_by_tenant(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._db.transaction() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM {ENTITY_F01} WHERE tenant_id = ? "
                 "ORDER BY updated_at DESC LIMIT ?",
                 (tenant_id, limit),
@@ -310,8 +307,8 @@ class LearnedRouterRepository:
         tenant_id: str,
         payload: RouteUpdateRequest,
     ) -> Optional[dict[str, Any]]:
-        with self._write_transaction():
-            existing = self._conn.execute(
+        with self._db.transaction(f"f01:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F01} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -319,6 +316,8 @@ class LearnedRouterRepository:
                 return None
             if str(existing["tenant_id"]) != tenant_id:
                 raise PermissionError("Cross-tenant update forbidden.")
+            if existing["status"] == "DISPATCHING":
+                raise Batch01ConflictError("Dispatch in progress")
             current_ver = int(existing["version"])
             if current_ver != payload.expected_version:
                 raise Batch01ConflictError(
@@ -331,7 +330,7 @@ class LearnedRouterRepository:
             checksum = sha256_hex(
                 f"{existing['audit_checksum']}:{payload.status}:{model}:{next_ver}"
             )
-            self._conn.execute(
+            conn.execute(
                 f"""
                 UPDATE {ENTITY_F01}
                 SET status = ?, selected_model = ?, version = ?,
@@ -349,24 +348,71 @@ class LearnedRouterRepository:
                     current_ver,
                 ),
             )
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F01} WHERE id = ?",
                 (item_id,),
             ).fetchone()
             return dict(row) if row is not None else None
 
     def delete(self, *, item_id: str, tenant_id: str) -> Optional[bool]:
-        with self._write_transaction():
-            existing = self._conn.execute(
-                f"SELECT tenant_id FROM {ENTITY_F01} WHERE id = ?",
+        with self._db.transaction(f"f01:{tenant_id}") as conn:
+            existing = conn.execute(
+                f"SELECT tenant_id,status FROM {ENTITY_F01} WHERE id = ?",
                 (item_id,),
             ).fetchone()
             if existing is None:
                 return None
             if str(existing["tenant_id"]) != tenant_id:
                 return False
-            self._conn.execute(
+            if existing["status"] == "DISPATCHING":
+                raise Batch01ConflictError("Dispatch in progress")
+            conn.execute(
                 f"DELETE FROM {ENTITY_F01} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             )
             return True
+
+    def dispatch_transition(
+        self,
+        tenant: str,
+        item: str,
+        version: int,
+        status: str,
+        elapsed: float | None = None,
+    ) -> None:
+        """Persist a one-shot claim before sending. Never repeat uncertain work."""
+        with self._db.transaction(f"f01:{tenant}") as conn:
+            row = conn.execute(
+                f"SELECT * FROM {ENTITY_F01} WHERE tenant_id=? AND id=?", (tenant, item)
+            ).fetchone()
+            if row is None or row["version"] != version:
+                raise Batch01ConflictError("Decision changed")
+            if status == "DISPATCHING":
+                if row["status"] != "ROUTED":
+                    raise Batch01ConflictError("Decision is not ready")
+                claim = conn.execute(
+                    "INSERT INTO jw_f01_dispatches (tenant_id,route_id,outcome) "
+                    "VALUES (?,?,?) ON CONFLICT (tenant_id,route_id) DO NOTHING",
+                    (tenant, item, status),
+                )
+                if claim.rowcount != 1:
+                    raise Batch01ConflictError("Already dispatched")
+            else:
+                if row["status"] != "DISPATCHING" or status not in {
+                    "COMPLETED",
+                    "DEGRADED",
+                }:
+                    raise Batch01ConflictError("No active dispatch")
+                conn.execute(
+                    "UPDATE jw_f01_dispatches SET outcome=?,elapsed_ms=? "
+                    "WHERE tenant_id=? AND route_id=?",
+                    (status, elapsed, tenant, item),
+                )
+            digest = sha256_hex(
+                canonical_json([row["audit_checksum"], status, version + 1, elapsed])
+            )
+            conn.execute(
+                f"UPDATE {ENTITY_F01} SET status=?,version=?,"
+                "audit_checksum=?,updated_at=? WHERE tenant_id=? AND id=?",
+                (status, version + 1, digest, time.time(), tenant, item),
+            )

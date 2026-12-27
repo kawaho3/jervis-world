@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 
 faiss = pytest.importorskip("faiss")
@@ -57,6 +60,25 @@ def _make_backend() -> FAISSMemory:
 # ------------------------------------------------------------------
 # Tests
 # ------------------------------------------------------------------
+
+
+def test_storage_discovery_does_not_load_native_faiss():
+    """An installed backend is registered before its native library is loaded."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import openjarvis.tools.storage; import sys; "
+            "from openjarvis.core.registry import MemoryRegistry; "
+            "assert MemoryRegistry.contains('faiss'); "
+            "assert 'faiss' not in sys.modules; "
+            "assert 'numpy' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_registration():

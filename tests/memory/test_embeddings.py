@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
-st = pytest.importorskip("sentence_transformers")
-
-from openjarvis.tools.storage.embeddings import (  # noqa: E402
+from openjarvis.tools.storage.embeddings import (
     Embedder,
     SentenceTransformerEmbedder,
 )
 
 
-@pytest.fixture()
+@pytest.fixture(scope="module")
 def embedder() -> SentenceTransformerEmbedder:
+    model_dir = os.getenv("JERVIS_TEST_MINILM_DIR")
+    if model_dir:
+        assert (Path(model_dir) / "model.safetensors").is_file(), (
+            "The provisioned MiniLM checkpoint is missing."
+        )
+        return SentenceTransformerEmbedder(model_dir)
+    pytest.importorskip("sentence_transformers")
     return SentenceTransformerEmbedder()
 
 
@@ -48,7 +56,27 @@ def test_empty_input(embedder: SentenceTransformerEmbedder):
 
     vecs = embedder.embed([])
     assert isinstance(vecs, np.ndarray)
-    assert vecs.shape[0] == 0
+    assert vecs.shape == (0, embedder.dim())
+
+
+def test_related_texts_rank_ahead_of_an_unrelated_text(
+    embedder: SentenceTransformerEmbedder,
+):
+    """Use the actual model's vectors to distinguish related text."""
+    import numpy as np
+
+    query, related, unrelated = embedder.embed(
+        [
+            "A kitten sleeps on the sofa.",
+            "A young cat is resting on a couch.",
+            "The satellite is in orbit around Mars.",
+        ]
+    )
+    assert np.isfinite([query, related, unrelated]).all()
+    assert all(np.linalg.norm(vector) > 0 for vector in (query, related, unrelated))
+    near = np.dot(query, related) / (np.linalg.norm(query) * np.linalg.norm(related))
+    far = np.dot(query, unrelated) / (np.linalg.norm(query) * np.linalg.norm(unrelated))
+    assert near > far + 0.2
 
 
 def test_missing_dep(monkeypatch: pytest.MonkeyPatch):

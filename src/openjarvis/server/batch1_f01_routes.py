@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
+from contextlib import aclosing
 from typing import Any, AsyncIterator
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.batch1._shared import (
@@ -28,6 +31,8 @@ from openjarvis.core.platform_auth import (
     SQLiteAuthRepository,
     resolve_platform_db_path,
 )
+from openjarvis.core.types import Message, Role
+from openjarvis.server.platform_routes import feature_repository
 
 ROUTE_PREFIX = "/api/v2/jervis_world/learned-multi-provider-ai-model-router"
 ALIAS_PREFIX = "/api/v2/jervis_world/model-router"
@@ -52,16 +57,7 @@ def _auth_guard(request: Request) -> PlatformAuthGuard:
 
 
 def _repo(request: Request) -> LearnedRouterRepository:
-    repo = getattr(request.app.state, "batch1_f01_repo", None)
-    if repo is not None:
-        return repo
-    db_path = (
-        getattr(request.app.state, "platform_db_path", None)
-        or resolve_platform_db_path()
-    )
-    repo = LearnedRouterRepository(db_path)
-    request.app.state.batch1_f01_repo = repo
-    return repo
+    return feature_repository(request, "batch1_f01_repo", LearnedRouterRepository)
 
 
 def _authenticate(request: Request, required_role: str = "reader") -> AuthPrincipal:
@@ -103,6 +99,72 @@ def _create_decision(
 def _build_subrouter(prefix: str) -> APIRouter:
     sub = APIRouter(prefix=prefix, tags=["batch1-f01-model-router"])
 
+    @sub.post("/{item_id}/dispatch")
+    async def dispatch(item_id: str, request: Request):
+        principal = await asyncio.to_thread(_authenticate, request, "writer")
+        repo = await asyncio.to_thread(_repo, request)
+        row = await asyncio.to_thread(repo.get_by_id, item_id)
+        if row is None or row["tenant_id"] != principal.tenant_id:
+            raise HTTPException(404, "Unknown route")
+        state = request.app.state
+        engine = getattr(state, "engine", None)
+        provider = {"local-vllm": "vllm", "local-ollama": "ollama"}.get(
+            row["selected_provider"], row["selected_provider"]
+        )
+        if (
+            engine is None
+            or getattr(state, "model", None) != row["selected_model"]
+            or getattr(state, "engine_name", None) != provider
+        ):
+            raise HTTPException(503, "Selected provider and model are not configured")
+        payload = RouteCreateRequest.model_validate_json(row["payload_json"])
+        args = (principal.tenant_id, item_id)
+        try:
+            await asyncio.to_thread(
+                repo.dispatch_transition, *args, row["version"], "DISPATCHING"
+            )
+        except Batch01ConflictError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+        started = time.monotonic()
+        outcome = "DEGRADED"
+        try:
+            content = []
+            async with asyncio.timeout(payload.max_latency_ms / 1000):
+                async with aclosing(
+                    engine.stream(
+                        [Message(role=Role.USER, content=payload.query)],
+                        model=row["selected_model"],
+                        max_tokens=1024,
+                    )
+                ) as stream:
+                    async for part in stream:
+                        content.append(part)
+            if not any(content):
+                raise HTTPException(502, "Provider returned no text")
+            outcome = "COMPLETED"
+            return {
+                "route_id": item_id,
+                "content": "".join(content),
+                "model": row["selected_model"],
+            }
+        except TimeoutError as exc:
+            raise HTTPException(504, "Provider timed out") from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(502, "Provider failed") from exc
+        finally:
+            elapsed = (time.monotonic() - started) * 1000
+            await asyncio.shield(
+                asyncio.to_thread(
+                    repo.dispatch_transition,
+                    *args,
+                    row["version"] + 1,
+                    outcome,
+                    elapsed,
+                )
+            )
+
     @sub.get("/health")
     def health(request: Request) -> dict[str, Any]:
         repo = _repo(request)
@@ -114,7 +176,9 @@ def _build_subrouter(prefix: str) -> APIRouter:
 
     @sub.get("")
     @sub.get("/items")
-    def list_items(request: Request, limit: int = 50) -> dict[str, Any]:
+    def list_items(
+        request: Request, limit: int = Query(50, ge=1, le=200)
+    ) -> dict[str, Any]:
         principal = _authenticate(request, required_role="reader")
         items = _repo(request).list_by_tenant(principal.tenant_id, limit=limit)
         return {"items": items, "count": len(items)}
@@ -227,7 +291,12 @@ def _build_subrouter(prefix: str) -> APIRouter:
     @sub.delete("/{item_id}")
     def delete_item(item_id: str, request: Request) -> dict[str, Any]:
         principal = _authenticate(request, required_role="writer")
-        deleted = _repo(request).delete(item_id=item_id, tenant_id=principal.tenant_id)
+        try:
+            deleted = _repo(request).delete(
+                item_id=item_id, tenant_id=principal.tenant_id
+            )
+        except Batch01ConflictError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
         if deleted is None:
             raise HTTPException(
                 status_code=404,

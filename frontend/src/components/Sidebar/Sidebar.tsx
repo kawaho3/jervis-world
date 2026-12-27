@@ -1,3 +1,4 @@
+import { controlRoutes } from './controlRoutes';
 import { useState } from 'react';
 import { useNavigate, useLocation } from 'react-router';
 import {
@@ -194,7 +195,22 @@ export function Sidebar() {
           </div>
 
           {/* Bottom nav */}
-          <nav className="px-2 pb-3 pt-2 flex flex-col gap-0.5" style={{ borderTop: '1px solid var(--color-border)' }}>
+          <nav className="px-2 pb-3 pt-2 flex flex-col gap-0.5 overflow-y-auto shrink-0 max-h-[55vh]" style={{ borderTop: '1px solid var(--color-border)' }}>
+            <label className="px-3 py-1 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+              Production controls
+              <select
+                className="block w-full mt-1 rounded border px-1 py-1.5 text-sm"
+                style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)' }}
+                value={controlRoutes.find(({ path }) => path === location.pathname)?.path ?? ''}
+                onChange={(event) => navigate(event.currentTarget.value)}
+                aria-label="Production controls"
+              >
+                <option disabled value="">Select a feature batch</option>
+                {controlRoutes.map(({ path, label }) => (
+                  <option key={path} value={path}>{label}</option>
+                ))}
+              </select>
+            </label>
             {navItems.map((item) => {
               const isActive = location.pathname === item.path;
               return (

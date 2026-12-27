@@ -1,0 +1,94 @@
+"""F01 migration, scoped authorization and cross-worker replay."""
+
+from openjarvis.server.batch1_f01_routes import ROUTE_PREFIX
+
+
+def test_concurrent_http_contract(exercise_feature):
+    exercise_feature(
+        1, ROUTE_PREFIX, {"query": "explain database locks"}, {"priority": "quality"}
+    )
+
+
+def test_dispatch_claim_is_durable(repository_db):
+    from uuid import uuid4
+
+    import pytest
+
+    from openjarvis.core.batch1._shared import Batch01ConflictError
+    from openjarvis.core.batch1.f01_learned_router import (
+        LearnedRouterRepository,
+        RouteCreateRequest,
+        RouteUpdateRequest,
+    )
+
+    a, b = (
+        LearnedRouterRepository(repository_db),
+        LearnedRouterRepository(repository_db),
+    )
+    owner = uuid4().hex
+    row, _ = a.create(
+        tenant_id=owner,
+        idempotency_key="item",
+        payload=RouteCreateRequest(query="hello"),
+    )
+    item = row["id"]
+    a.dispatch_transition(owner, item, 1, "DISPATCHING")
+    with pytest.raises(Batch01ConflictError):
+        b.dispatch_transition(owner, item, 1, "DISPATCHING")
+    b.dispatch_transition(owner, item, 2, "DEGRADED", 20.0)
+    assert a.get_by_id(item)["status"] == "DEGRADED"
+    b.update(
+        tenant_id=owner,
+        item_id=item,
+        payload=RouteUpdateRequest(expected_version=3, status="ROUTED"),
+    )
+    with pytest.raises(Batch01ConflictError):
+        a.dispatch_transition(owner, item, 4, "DISPATCHING")
+
+
+def test_configured_engine_dispatch_only_once(tmp_path, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from openjarvis.core.platform_auth import SQLiteAuthRepository
+    from openjarvis.engine.openai_compat_engines import OpenAICompatEngine
+    from openjarvis.server.batch1_f01_routes import router
+
+    monkeypatch.setenv("OPENJARVIS_SIGNING_SECRET", "a" * 48)
+    db = tmp_path / "auth.db"
+    auth = SQLiteAuthRepository(db)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.platform_db_path = db
+    key = auth.create_api_key(tenant_id="tenant1", actor_id="user")
+    headers = {"X-API-Key": key, "Idempotency-Key": "r1"}
+    calls = []
+
+    def upstream(request):
+        calls.append(request.url.path)
+        return httpx.Response(
+            200,
+            text='data: {"choices":[{"delta":{"content":"output"}}]}\n\n'
+            "data: [DONE]\n\n",
+        )
+
+    engine = OpenAICompatEngine(host="http://127.0.0.1")
+    engine._async_transport = httpx.MockTransport(upstream)
+    try:
+        with TestClient(app) as client:
+            decision = client.post(
+                ROUTE_PREFIX, headers=headers, json={"query": "hello"}
+            ).json()["item"]
+            url = f"{ROUTE_PREFIX}/{decision['id']}/dispatch"
+            assert client.post(url, headers=headers).status_code == 503
+            app.state.engine = engine
+            app.state.model = decision["selected_model"]
+            app.state.engine_name = "vllm"
+            result = client.post(url, headers=headers)
+            assert result.status_code == 200 and result.json()["content"] == "output"
+            assert client.post(url, headers=headers).status_code == 409
+            assert calls == ["/v1/chat/completions"]
+    finally:
+        engine._client.close()
+        auth.close()

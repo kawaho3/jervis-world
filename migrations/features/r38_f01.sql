@@ -22,3 +22,11 @@ CREATE TABLE IF NOT EXISTS jervis_world_core_f01_state_f01 (
 
 CREATE INDEX IF NOT EXISTS idx_f01_tenant_updated
     ON jervis_world_core_f01_state_f01 (tenant_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS jw_f01_dispatches (
+    tenant_id TEXT NOT NULL,
+    route_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    elapsed_ms DOUBLE PRECISION,
+    PRIMARY KEY (tenant_id, route_id)
+);
