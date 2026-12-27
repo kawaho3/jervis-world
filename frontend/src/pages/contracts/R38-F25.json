@@ -1,0 +1,11 @@
+{
+  "create": {
+    "flag_key": "chart",
+    "subject_key": "subject",
+    "rollout_pct": 50
+  },
+  "update": {
+    "rollout_pct": 50
+  },
+  "instructions": "Choose the subject, flag and rollout percentage. Use the same subject for repeat evaluations."
+}
