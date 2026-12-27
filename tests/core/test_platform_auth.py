@@ -101,3 +101,30 @@ def test_session_and_membership_cross_tenant_blocked(tmp_path: Path) -> None:
         )
     assert exc_cross.value.status_code == 401
     repo.close()
+
+
+def test_revoke_and_conflicting_credentials(tmp_path):
+    repo = SQLiteAuthRepository(tmp_path / "auth.db")
+    guard = PlatformAuthGuard(repo, signing_secret=VALID_SECRET)
+    try:
+        key = repo.create_api_key(tenant_id="a", actor_id="u")
+        session = repo.create_session_and_membership(tenant_id="a", actor_id="u")
+        principal = guard.authenticate_headers({"X-API-Key": key, "X-Tenant-Id": "b"})
+        assert principal.tenant_id == "a"
+        with pytest.raises(PlatformAuthError, match="Cross-tenant"):
+            guard.assert_tenant_ownership(principal, "b")
+        with pytest.raises(PlatformAuthError, match="one credential"):
+            guard.authenticate_headers({"X-API-Key": key, "X-Session-Token": session})
+        repo.revoke_session(session)
+        assert repo.lookup_session(session, "a") is None
+        with pytest.raises(ValueError):
+            repo.create_api_key(
+                tenant_id="a", actor_id="u", expires_in_seconds=float("nan")
+            )
+        with pytest.raises(ValueError):
+            repo.create_session_and_membership(
+                tenant_id="a", actor_id="u", ttl_seconds=float("inf")
+            )
+        assert not verify_hmac_sha256("body", "é", VALID_SECRET)
+    finally:
+        repo.close()

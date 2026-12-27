@@ -1,3 +1,4 @@
+import { platformFetch } from '../lib/api';
 import {
   useCallback,
   useEffect,
@@ -693,7 +694,7 @@ export function Batch15ControlPage() {
         [feature.code]: { status: 'checking', detail: 'Probing endpoint...' },
       }));
       try {
-        const response = await fetch(`${feature.endpoint}/health`, {
+        const response = await platformFetch(`${feature.endpoint}/health`, {
           method: 'GET',
           headers: buildAuthHeaders(savedToken),
         });
@@ -750,7 +751,7 @@ export function Batch15ControlPage() {
       setLoadingList(true);
       setErrorState(null);
       try {
-        const response = await fetch(feature.endpoint, {
+        const response = await platformFetch(feature.endpoint, {
           method: 'GET',
           headers: buildAuthHeaders(savedToken),
         });
@@ -855,7 +856,7 @@ export function Batch15ControlPage() {
 
     try {
       if (editingRecordId) {
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(editingRecordId)}`,
           {
             method: 'PATCH',
@@ -881,7 +882,7 @@ export function Batch15ControlPage() {
         await loadRecords(activeFeature);
       } else {
         const idempotencyKey = generateIdempotencyKey(activeFeature.code);
-        const response = await fetch(activeFeature.endpoint, {
+        const response = await platformFetch(activeFeature.endpoint, {
           method: 'POST',
           headers: buildAuthHeaders(savedToken, idempotencyKey),
           body: JSON.stringify({
@@ -917,7 +918,7 @@ export function Batch15ControlPage() {
     setErrorState(null);
     setSuccessMessage(null);
     try {
-      const response = await fetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
+      const response = await platformFetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
         method: 'PATCH',
         headers: buildAuthHeaders(savedToken),
         body: JSON.stringify({
@@ -949,7 +950,7 @@ export function Batch15ControlPage() {
     setErrorState(null);
     setSuccessMessage(null);
     try {
-      const response = await fetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
+      const response = await platformFetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
         method: 'DELETE',
         headers: buildAuthHeaders(savedToken),
       });

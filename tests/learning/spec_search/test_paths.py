@@ -18,8 +18,22 @@ class TestResolveSpecSearchRoot:
         from openjarvis.learning.spec_search.storage import paths
 
         monkeypatch.delenv("OPENJARVIS_HOME", raising=False)
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
         result = paths.resolve_spec_search_root()
         assert result == Path.home() / ".openjarvis" / "learning"
+
+    def test_xdg_fallback_and_explicit_override(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from openjarvis.learning.spec_search.storage import paths
+
+        monkeypatch.delenv("OPENJARVIS_HOME", raising=False)
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+        assert paths.resolve_spec_search_root() == tmp_path / "openjarvis" / "learning"
+        monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path / "explicit"))
+        assert paths.resolve_spec_search_root() == tmp_path / "explicit" / "learning"
 
     def test_respects_openjarvis_home_env_var(
         self,

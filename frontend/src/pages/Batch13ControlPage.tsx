@@ -1,3 +1,4 @@
+import { platformFetch } from '../lib/api';
 import {
   useCallback,
   useEffect,
@@ -645,7 +646,7 @@ export function Batch13ControlPage() {
         [feature.code]: { status: 'checking', detail: 'Checking service health...' },
       }));
       try {
-        const response = await fetch(`${feature.endpoint}/health`, {
+        const response = await platformFetch(`${feature.endpoint}/health`, {
           method: 'GET',
           headers: buildAuthHeaders(bearerToken),
         });
@@ -702,7 +703,7 @@ export function Batch13ControlPage() {
       setLoadingList(true);
       setErrorState(null);
       try {
-        const response = await fetch(feature.endpoint, {
+        const response = await platformFetch(feature.endpoint, {
           method: 'GET',
           headers: buildAuthHeaders(bearerToken),
         });
@@ -827,7 +828,7 @@ export function Batch13ControlPage() {
       if (editingRecordId === null) {
         const idempotencyKey = generateIdempotencyKey(activeFeature.code);
         setLastIdempotencyKey(idempotencyKey);
-        const response = await fetch(activeFeature.endpoint, {
+        const response = await platformFetch(activeFeature.endpoint, {
           method: 'POST',
           headers: buildAuthHeaders(savedToken, {
             'Content-Type': 'application/json',
@@ -857,7 +858,7 @@ export function Batch13ControlPage() {
         setFormDraft(createDraftFromConfig(activeFeature));
         await loadRecords(activeFeature, savedToken);
       } else {
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(editingRecordId)}`,
           {
             method: 'PATCH',
@@ -911,7 +912,7 @@ export function Batch13ControlPage() {
     setErrorState(null);
     setSuccessMessage(null);
     try {
-      const response = await fetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
+      const response = await platformFetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
         method: 'PATCH',
         headers: buildAuthHeaders(savedToken, {
           'Content-Type': 'application/json',
@@ -953,7 +954,7 @@ export function Batch13ControlPage() {
     setErrorState(null);
     setSuccessMessage(null);
     try {
-      const response = await fetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
+      const response = await platformFetch(`${activeFeature.endpoint}/${encodeURIComponent(record.id)}`, {
         method: 'DELETE',
         headers: buildAuthHeaders(savedToken),
       });

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hmac
 import json
-import sqlite3
 import threading
 import time
 import uuid
@@ -19,7 +18,11 @@ from openjarvis.core.batch1._shared import (
     SlidingWindowCircuitBreaker,
     canonical_json,
 )
-from openjarvis.core.platform_auth import resolve_platform_db_path, sha256_hex
+from openjarvis.core.platform_auth import sha256_hex
+from openjarvis.core.platform_database import (
+    RepositoryDatabase,
+    database_for,
+)
 
 EVENT_TYPE_F06 = "com.kestrel.r38.local_vllm_ollama_cloud_hybrid_burst.v1"
 ENTITY_F06 = "jervis_world_core_f06_state_f06"
@@ -138,34 +141,27 @@ def _updated_tier(
             _local_tier(original) if current == "cloud-burst" else current
         )
     else:
-        tier = update.target_tier or current
+        if update.target_tier is not None and update.target_tier != current:
+            raise Batch01ValidationError("Completion cannot reassign the provider")
+        tier = current
     if tier == "cloud-burst" and not original.allow_cloud_burst:
         raise Batch01ValidationError("Cloud burst is disabled for this dispatch.")
     return tier
 
 
 class HybridBurstRepository:
-    """Thread-safe SQLite WAL repository for R38-F06 hybrid burst dispatches."""
+    """Transactional repository for R38-F06 hybrid burst dispatches."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
-        self._db_path = resolve_platform_db_path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: RepositoryDatabase | Path | str | None = None) -> None:
+        self._db = database_for(db_path)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            check_same_thread=False,
-            timeout=30.0,
-        )
-        self._conn.row_factory = sqlite3.Row
         self.breaker = SlidingWindowCircuitBreaker(
             failure_threshold=5,
             window_seconds=30.0,
         )
         self._degraded_tenants: set[str] = set()
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.executescript(_SCHEMA_SQL)
-            self._conn.commit()
+        with self._db.transaction("platform:schema") as conn:
+            conn.executescript(_SCHEMA_SQL)
 
     def set_tenant_degraded(self, tenant_id: str, degraded: bool) -> None:
         with self._lock:
@@ -193,8 +189,8 @@ class HybridBurstRepository:
         payload_json = canonical_json(payload_dict)
         payload_hash = sha256_hex(payload_json)
 
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f06:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F06} "
                 "WHERE tenant_id = ? AND idempotency_key = ?",
                 (tenant_id, idempotency_key),
@@ -217,7 +213,7 @@ class HybridBurstRepository:
             checksum = sha256_hex(
                 f"{rec_id}:{tenant_id}:{tier}:{endpoint}:{payload_hash}:1"
             )
-            self._conn.execute(
+            conn.execute(
                 f"""
                 INSERT INTO {ENTITY_F06}
                     (id, tenant_id, idempotency_key, workload_type,
@@ -245,24 +241,23 @@ class HybridBurstRepository:
                     now,
                 ),
             )
-            self._conn.commit()
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F06} WHERE id = ?",
                 (rec_id,),
             ).fetchone()
             return dict(row), True
 
     def get_by_id(self, item_id: str) -> Optional[dict[str, Any]]:
-        with self._lock:
-            row = self._conn.execute(
+        with self._db.transaction() as conn:
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F06} WHERE id = ?",
                 (item_id,),
             ).fetchone()
             return dict(row) if row is not None else None
 
     def list_by_tenant(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._db.transaction() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM {ENTITY_F06} WHERE tenant_id = ? "
                 "ORDER BY updated_at DESC LIMIT ?",
                 (tenant_id, limit),
@@ -276,8 +271,8 @@ class HybridBurstRepository:
         tenant_id: str,
         payload: HybridBurstUpdateRequest,
     ) -> Optional[dict[str, Any]]:
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f06:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT * FROM {ENTITY_F06} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -291,6 +286,8 @@ class HybridBurstRepository:
                     f"Version mismatch: expected {payload.expected_version}, "
                     f"actual {current_ver}."
                 )
+            if existing["status"] == "COMPLETED":
+                raise Batch01ConflictError("Completed dispatch is immutable")
             next_ver = current_ver + 1
             original = HybridBurstCreateRequest.model_validate(
                 json.loads(existing["payload_json"])
@@ -304,7 +301,7 @@ class HybridBurstRepository:
             checksum = sha256_hex(
                 f"{existing['audit_checksum']}:{payload.status}:{tier}:{endpoint}:{cost}:{next_ver}"
             )
-            cursor = self._conn.execute(
+            cursor = conn.execute(
                 f"""
                 UPDATE {ENTITY_F06}
                 SET status = ?, target_tier = ?, provider_endpoint = ?,
@@ -327,18 +324,16 @@ class HybridBurstRepository:
                 ),
             )
             if cursor.rowcount != 1:
-                self._conn.rollback()
                 raise Batch01ConflictError("Dispatch changed during the update.")
-            self._conn.commit()
-            row = self._conn.execute(
+            row = conn.execute(
                 f"SELECT * FROM {ENTITY_F06} WHERE id = ?",
                 (item_id,),
             ).fetchone()
             return dict(row) if row is not None else None
 
     def delete(self, *, item_id: str, tenant_id: str) -> Optional[bool]:
-        with self._lock:
-            existing = self._conn.execute(
+        with self._db.transaction(f"f06:{tenant_id}") as conn:
+            existing = conn.execute(
                 f"SELECT tenant_id FROM {ENTITY_F06} WHERE id = ?",
                 (item_id,),
             ).fetchone()
@@ -346,9 +341,8 @@ class HybridBurstRepository:
                 return None
             if str(existing["tenant_id"]) != tenant_id:
                 return False
-            self._conn.execute(
+            conn.execute(
                 f"DELETE FROM {ENTITY_F06} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             )
-            self._conn.commit()
             return True

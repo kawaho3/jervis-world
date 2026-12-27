@@ -7,7 +7,7 @@ import os
 from typing import Any, AsyncIterator
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.batch1._shared import (
@@ -28,6 +28,7 @@ from openjarvis.core.platform_auth import (
     SQLiteAuthRepository,
     resolve_platform_db_path,
 )
+from openjarvis.server.platform_routes import feature_repository
 
 ROUTE_PREFIX = "/api/v2/jervis_world/local-vllm-ollama-cloud-hybrid-burst"
 ALIAS_PREFIX = "/api/v2/jervis_world/hybrid-burst"
@@ -52,16 +53,7 @@ def _auth_guard(request: Request) -> PlatformAuthGuard:
 
 
 def _repo(request: Request) -> HybridBurstRepository:
-    repo = getattr(request.app.state, "batch2_f06_repo", None)
-    if repo is not None:
-        return repo
-    db_path = (
-        getattr(request.app.state, "platform_db_path", None)
-        or resolve_platform_db_path()
-    )
-    repo = HybridBurstRepository(db_path)
-    request.app.state.batch2_f06_repo = repo
-    return repo
+    return feature_repository(request, "batch2_f06_repo", HybridBurstRepository)
 
 
 def _authenticate(request: Request, required_role: str = "reader") -> AuthPrincipal:
@@ -114,7 +106,9 @@ def _build_subrouter(prefix: str) -> APIRouter:
 
     @sub.get("")
     @sub.get("/items")
-    def list_items(request: Request, limit: int = 50) -> dict[str, Any]:
+    def list_items(
+        request: Request, limit: int = Query(50, ge=1, le=200)
+    ) -> dict[str, Any]:
         principal = _authenticate(request, required_role="reader")
         items = _repo(request).list_by_tenant(principal.tenant_id, limit=limit)
         return {"items": items, "count": len(items)}

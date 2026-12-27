@@ -1,0 +1,10 @@
+{
+  "create": {
+    "queue_depth": 10,
+    "allow_cloud_burst": false
+  },
+  "update": {
+    "status": "COMPLETED"
+  },
+  "instructions": "Describe the queue and cloud preference. Only mark completed work as complete."
+}

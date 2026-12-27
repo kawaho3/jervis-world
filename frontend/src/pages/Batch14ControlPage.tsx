@@ -1,3 +1,4 @@
+import { platformFetch } from '../lib/api';
 import {
   useCallback,
   useEffect,
@@ -738,7 +739,7 @@ export function Batch14ControlPage() {
         [feature.code]: { status: 'checking', detail: 'Checking endpoint health...' },
       }));
       try {
-        const response = await fetch(`${feature.endpoint}/health`, {
+        const response = await platformFetch(`${feature.endpoint}/health`, {
           method: 'GET',
           headers: createAuthHeaders(bearerToken),
         });
@@ -799,7 +800,7 @@ export function Batch14ControlPage() {
       setLoading(true);
       setError(null);
       try {
-        const response = await fetch(feature.endpoint, {
+        const response = await platformFetch(feature.endpoint, {
           method: 'GET',
           headers: createAuthHeaders(bearerToken),
         });
@@ -916,7 +917,7 @@ export function Batch14ControlPage() {
     try {
       if (editingRecordId === null) {
         const idempotencyKey = generateIdempotencyKey();
-        const response = await fetch(activeFeature.endpoint, {
+        const response = await platformFetch(activeFeature.endpoint, {
           method: 'POST',
           headers: createAuthHeaders(savedToken, idempotencyKey),
           body: JSON.stringify({
@@ -934,7 +935,7 @@ export function Batch14ControlPage() {
           `Created ${activeFeature.code} record "${trimmedName}" (Idempotency-Key: ${idempotencyKey}).`,
         );
       } else {
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(editingRecordId)}`,
           {
             method: 'PATCH',
@@ -974,7 +975,7 @@ export function Batch14ControlPage() {
     setError(null);
     setSuccessMessage(null);
     try {
-      const response = await fetch(
+      const response = await platformFetch(
         `${activeFeature.endpoint}/${encodeURIComponent(record.id)}`,
         {
           method: 'PATCH',
@@ -1011,7 +1012,7 @@ export function Batch14ControlPage() {
     setError(null);
     setSuccessMessage(null);
     try {
-      const response = await fetch(
+      const response = await platformFetch(
         `${activeFeature.endpoint}/${encodeURIComponent(record.id)}`,
         {
           method: 'DELETE',
