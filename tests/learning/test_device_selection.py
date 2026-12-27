@@ -1,83 +1,39 @@
-"""Tests for PyTorch device selection (cuda > mps > cpu)."""
+"""Tests for the trainers' PyTorch device selection (cuda > mps > cpu)."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 
+import pytest
+
+from openjarvis.learning.intelligence.orchestrator import (
+    _select_torch_device,
+    grpo_trainer,
+    sft_trainer,
+)
+
+
+@pytest.mark.parametrize("trainer", [sft_trainer, grpo_trainer])
 class TestSelectTorchDevice:
-    """Tests for _select_torch_device() logic in orchestrator trainers.
+    def test_no_torch_returns_none(self, monkeypatch, trainer):
+        monkeypatch.setattr(trainer, "HAS_TORCH", False)
+        monkeypatch.setattr(trainer, "torch", None)
+        assert trainer._select_torch_device() is None
 
-    Since torch is not installed in the test environment, we test the
-    selection logic directly rather than through the function (which
-    returns None when torch is absent).
-    """
-
-    def test_no_torch_returns_none(self):
-        """Without torch, _select_torch_device returns None."""
-        from openjarvis.learning.intelligence.orchestrator.sft_trainer import (
-            _select_torch_device,
+    @pytest.mark.parametrize(
+        ("cuda", "mps", "expected"),
+        [(True, True, "cuda"), (False, True, "mps"), (False, False, "cpu")],
+    )
+    def test_device_priority(self, monkeypatch, trainer, cuda, mps, expected):
+        torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: cuda),
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps)),
+            device=lambda name: name,
         )
+        monkeypatch.setattr(trainer, "HAS_TORCH", True)
+        monkeypatch.setattr(trainer, "torch", torch)
+        assert trainer._select_torch_device() == expected
 
-        # torch is not installed in test env, so HAS_TORCH is False
-        assert _select_torch_device() is None
 
-    def test_cuda_preferred(self):
-        """CUDA is selected when available (logic test)."""
-        has_cuda = True
-        has_mps = True
-
-        if has_cuda:
-            choice = "cuda"
-        elif has_mps:
-            choice = "mps"
-        else:
-            choice = "cpu"
-
-        assert choice == "cuda"
-
-    def test_mps_fallback(self):
-        """MPS is selected when CUDA is not available but MPS is."""
-        has_cuda = False
-        has_mps = True
-
-        if has_cuda:
-            choice = "cuda"
-        elif has_mps:
-            choice = "mps"
-        else:
-            choice = "cpu"
-
-        assert choice == "mps"
-
-    def test_cpu_last_resort(self):
-        """CPU is selected when neither CUDA nor MPS is available."""
-        has_cuda = False
-        has_mps = False
-
-        if has_cuda:
-            choice = "cuda"
-        elif has_mps:
-            choice = "mps"
-        else:
-            choice = "cpu"
-
-        assert choice == "cpu"
-
-    def test_function_exists_in_both_trainers(self):
-        """_select_torch_device is defined in both trainers."""
-        from openjarvis.learning.intelligence.orchestrator.grpo_trainer import (
-            _select_torch_device as grpo_fn,
-        )
-        from openjarvis.learning.intelligence.orchestrator.sft_trainer import (
-            _select_torch_device as sft_fn,
-        )
-
-        assert callable(sft_fn)
-        assert callable(grpo_fn)
-
-    def test_exported_from_orchestrator_init(self):
-        """_select_torch_device is exported from orchestrator package."""
-        from openjarvis.learning.intelligence.orchestrator import (
-            _select_torch_device,
-        )
-
-        assert callable(_select_torch_device)
+def test_exported_from_orchestrator_init():
+    assert callable(_select_torch_device)

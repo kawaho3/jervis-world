@@ -360,7 +360,8 @@ class OnboardingImporterRepository:
         return [self._row_to_dict(r) for r in rows]
 
     def list_searchable_imports(
-        self, tenant_id: str,
+        self,
+        tenant_id: str,
     ) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(

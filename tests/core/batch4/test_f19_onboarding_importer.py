@@ -429,11 +429,13 @@ def test_approved_knowledge_is_searchable_only_by_its_tenant(tmp_path: Path) -> 
     assert listed.status_code == 200
     assert listed.headers["cache-control"] == "no-store"
     assert listed.json() == {
-        "items": [{
-            "id": draft["id"],
-            "indexed_knowledge_count": 1,
-            "updated_at": result.json()["item"]["updated_at"],
-        }]
+        "items": [
+            {
+                "id": draft["id"],
+                "indexed_knowledge_count": 1,
+                "updated_at": result.json()["item"]["updated_at"],
+            }
+        ]
     }
     found = client.get(search, headers=owner, params={"q": "quince"})
     assert found.headers["cache-control"] == "no-store"
@@ -443,22 +445,30 @@ def test_approved_knowledge_is_searchable_only_by_its_tenant(tmp_path: Path) -> 
     assert (
         client.get(search, headers=owner, params={"q": "missing"}).json()["items"] == []
     )
-    partition, = tmp_path.glob("f19_test.sqlite3.onboarding-knowledge/*.sqlite3")
+    (partition,) = tmp_path.glob("f19_test.sqlite3.onboarding-knowledge/*.sqlite3")
     missing = partition.with_suffix(".offline")
     partition.rename(missing)
     recovered = client.get(search, headers=owner, params={"q": "quince"})
     assert recovered.status_code == 200
     assert recovered.headers["cache-control"] == "no-store"
     assert recovered.json() == {
-        "items": found.json()["items"], "search_mode": "reviewed_snapshot",
+        "items": found.json()["items"],
+        "search_mode": "reviewed_snapshot",
     }
     assert found.json()["search_mode"] == "indexed"
     assert not partition.exists()
+    assert (
+        client.get(
+            search,
+            headers=outsider,
+            params={"q": "quince"},
+        ).status_code
+        == 403
+    )
     assert client.get(
-        search, headers=outsider, params={"q": "quince"},
-    ).status_code == 403
-    assert client.get(
-        search, headers=owner, params={"q": "unmatched"},
+        search,
+        headers=owner,
+        params={"q": "unmatched"},
     ).json() == {"items": [], "search_mode": "reviewed_snapshot"}
     missing.rename(partition)
     assert client.delete(item_path, headers=owner).status_code == 200
@@ -475,9 +485,10 @@ def test_search_fallback_is_bounded() -> None:
     index = ImportKnowledgeIndex("unused-platform.sqlite3")
     with pytest.raises(KnowledgeIndexUnavailable):
         index.search_reviewed_snapshot(
-            "import", [{"title": "Large", "content": "x" * 300_000}], "large",
+            "import",
+            [{"title": "Large", "content": "x" * 300_000}],
+            "large",
         )
-
 
 
 def test_interrupted_indexing_stays_private_and_resumes_without_duplicates(
@@ -542,7 +553,8 @@ def test_interrupted_indexing_stays_private_and_resumes_without_duplicates(
 
 
 def test_importer_exports_content_free_otlp_over_http(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -620,7 +632,7 @@ def test_importer_exports_content_free_otlp_over_http(
                 indexed = client.get(search, headers=owner, params=params)
                 assert denied.status_code == 403
                 assert indexed.status_code == 200
-                partition, = tmp_path.glob(
+                (partition,) = tmp_path.glob(
                     "f19_test.sqlite3.onboarding-knowledge/*.sqlite3",
                 )
                 partition.rename(partition.with_suffix(".offline"))
@@ -635,13 +647,21 @@ def test_importer_exports_content_free_otlp_over_http(
     spans = []
     for path, blob in records:
         assert path == "/v1/traces"
-        for sensitive in ("Private title", "traceprivatefruit", item_id, "tenant-a",
-                          owner["Authorization"], "trace-test"):
+        for sensitive in (
+            "Private title",
+            "traceprivatefruit",
+            item_id,
+            "tenant-a",
+            owner["Authorization"],
+            "trace-test",
+        ):
             assert sensitive.encode() not in blob
         packet = ExportTraceServiceRequest.FromString(blob)
         spans.extend(
-            span for resource in packet.resource_spans
-            for scope in resource.scope_spans for span in scope.spans
+            span
+            for resource in packet.resource_spans
+            for scope in resource.scope_spans
+            for span in scope.spans
         )
     assert all(not span.events for span in spans)
     statuses = [
@@ -650,6 +670,9 @@ def test_importer_exports_content_free_otlp_over_http(
     assert len(statuses) == 4
     assert statuses.count(Status.STATUS_CODE_ERROR) == 1
     assert [
-        attr.value.string_value for span in spans if span.name == "importer.search"
-        for attr in span.attributes if attr.key == "importer.search.mode"
+        attr.value.string_value
+        for span in spans
+        if span.name == "importer.search"
+        for attr in span.attributes
+        if attr.key == "importer.search.mode"
     ] == ["indexed", "reviewed_snapshot"]

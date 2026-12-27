@@ -39,7 +39,10 @@ class ImportKnowledgeIndex:
         return len(rows)
 
     def _write_rows(
-        self, store: KnowledgeStore, item_id: str, rows: list[dict[str, Any]],
+        self,
+        store: KnowledgeStore,
+        item_id: str,
+        rows: list[dict[str, Any]],
     ) -> None:
         for idx, row in enumerate(rows):
             identity = f"{item_id}:{idx}"
@@ -53,7 +56,10 @@ class ImportKnowledgeIndex:
             )
 
     def search_reviewed_snapshot(
-        self, item_id: str, rows: list[dict[str, Any]], query: str,
+        self,
+        item_id: str,
+        rows: list[dict[str, Any]],
+        query: str,
     ) -> list[dict[str, str]]:
         """Search one already-authorized import in memory, without sharing an index."""
         if not rows or len(rows) > MAX_ROWS:
@@ -84,7 +90,10 @@ class ImportKnowledgeIndex:
             raise KnowledgeIndexUnavailable() from exc
 
     def _results(
-        self, store: KnowledgeStore, item_id: str, query: str,
+        self,
+        store: KnowledgeStore,
+        item_id: str,
+        query: str,
     ) -> list[dict[str, str]]:
         matches = store.retrieve(query, source=self._source(item_id), top_k=10)
         return [

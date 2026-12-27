@@ -1,3 +1,4 @@
+import { platformFetch } from '../lib/api';
 import {
   useCallback,
   useEffect,
@@ -440,7 +441,7 @@ export function Batch04ControlPage({ initialFeature = 'R38-F16' }: { initialFeat
     async (feature: FeatureDefinition) => {
       setHealth({ status: 'checking', detail: 'Checking endpoint health...' });
       try {
-        const response = await fetch(`${feature.endpoint}/health`, {
+        const response = await platformFetch(`${feature.endpoint}/health`, {
           method: 'GET',
           headers: buildHeaders(),
         });
@@ -498,7 +499,7 @@ export function Batch04ControlPage({ initialFeature = 'R38-F16' }: { initialFeat
       setIsLoadingList(true);
       setErrorState(null);
       try {
-        const response = await fetch(feature.endpoint, {
+        const response = await platformFetch(feature.endpoint, {
           method: 'GET',
           headers: buildHeaders(),
         });
@@ -531,7 +532,7 @@ export function Batch04ControlPage({ initialFeature = 'R38-F16' }: { initialFeat
       setErrorState(null);
       setStatusNotice(null);
       try {
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(recordId)}`,
           {
             method: 'GET',
@@ -693,7 +694,7 @@ export function Batch04ControlPage({ initialFeature = 'R38-F16' }: { initialFeat
               config: parsedConfig,
             };
 
-        const response = await fetch(url, {
+        const response = await platformFetch(url, {
           method,
           headers: buildHeaders({ includeJson: true, idempotencyKey }),
           body: JSON.stringify(body),
@@ -735,7 +736,7 @@ export function Batch04ControlPage({ initialFeature = 'R38-F16' }: { initialFeat
       setStatusNotice(null);
       try {
         const idempotencyKey = generateIdempotencyKey(activeFeature.code);
-        const response = await fetch(
+        const response = await platformFetch(
           `${activeFeature.endpoint}/${encodeURIComponent(record.id)}`,
           {
             method: 'DELETE',

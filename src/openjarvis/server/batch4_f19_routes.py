@@ -284,7 +284,9 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 _enforce_rate_limit(repo, record["tenant_id"])
                 try:
                     rows = repo.knowledge.search_reviewed_snapshot(
-                        item_id, record["payload"]["records"], q,
+                        item_id,
+                        record["payload"]["records"],
+                        q,
                     )
                 except KnowledgeIndexUnavailable as exc:
                     raise _index_unavailable() from exc
@@ -311,7 +313,8 @@ def _build_subrouter(prefix: str) -> APIRouter:
                 )
                 if updated is not None:
                     span.set_attribute(
-                        "importer.transition.state", updated["onboarding_step"],
+                        "importer.transition.state",
+                        updated["onboarding_step"],
                     )
                 else:
                     span.set_status(StatusCode.ERROR)
