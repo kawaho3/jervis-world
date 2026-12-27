@@ -131,3 +131,20 @@ Run `python scripts/ci/control_smoke.py http://127.0.0.1:4173` with Playwright
 and Chromium against the built frontend preview. The navigation rehearsal
 covers 16 menu choices and deep links. Each downstream feature still needs
 its own authenticated form submission, conflict and provider tests.
+
+## Add a native control form
+
+For the shared request editor, add a matching JSON contract under
+`frontend/src/pages/contracts/`. Its filename is the feature code and its
+fields are `create`, `update`, `instructions` and, for PATCH routes, `method`.
+Use non-sensitive inputs. Keep versions out of the contract. The editor
+binds the record version and reuses the key only for unchanged retries.
+Use a dedicated form for features with more complex interaction.
+
+After building the frontend, run
+`.venv/bin/python scripts/ci/feature_request_smoke.py 03 04` with the numbers
+of the features installed in your checkout. The test uses loopback only,
+creates a temporary database and verifies creation, denial for a different
+tenant, update and version read-back. The frontend workflow discovers all
+installed contracts. The F01 form has its own stale-write and revocation
+test. Keep the real provider and collector tests separate from UI evidence.

@@ -4,11 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, prod/foundation-80pr]
     paths:
       - 'frontend/**'
       - '.github/workflows/frontend.yml'
       - 'scripts/ci/control_smoke.py'
+      - 'scripts/ci/*_request_smoke.py'
+      - 'src/openjarvis/server/batch*_routes.py'
+      - 'src/openjarvis/core/batch*/f*.py'
   workflow_dispatch:
 
 permissions:
@@ -65,16 +68,34 @@ jobs:
           # leaderboard is disabled (see src/lib/supabase.ts). No placeholder,
           # so a keyless CI build doesn't bake in a bogus anon key.
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_SUPABASE_ANON_KEY: ${{ github.base_ref != 'prod/foundation-80pr' && secrets.VITE_SUPABASE_ANON_KEY || '' }}
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
       - name: Verify built control pages in Chromium
         run: |
           set -euo pipefail
-          uv sync --project .. --locked --python 3.13 --extra browser
+          uv sync --project .. --locked --python 3.13 --extra browser --extra server
           ../.venv/bin/python -m playwright install --with-deps chromium
           node_modules/.bin/vite preview --host 127.0.0.1 --port 4173 --strictPort &
           server=$!
           trap 'kill "$server"' EXIT
           curl --retry 10 --retry-delay 1 --retry-connrefused -fsS http://127.0.0.1:4173/ -o /dev/null
           ../.venv/bin/python ../scripts/ci/control_smoke.py http://127.0.0.1:4173
+
+      - name: Exercise installed feature editors against the local API
+        working-directory: .
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          features=()
+          for contract in frontend/src/pages/contracts/R38-F*.json; do
+            name=$(basename "$contract" .json)
+            [[ "$name" =~ ^R38-F[0-9]{2}$ ]]
+            features+=("${name#R38-F}")
+          done
+          if (( ${#features[@]} )); then
+            .venv/bin/python scripts/ci/feature_request_smoke.py "${features[@]}"
+          fi
+          if [[ -f frontend/src/pages/model-router-contract.ts ]]; then
+            .venv/bin/python scripts/ci/router_request_smoke.py
+          fi

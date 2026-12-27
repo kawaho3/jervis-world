@@ -96,6 +96,13 @@ class RepositoryDatabase:
             with self.pool.connection() as conn, conn.transaction():
                 if scope is not None:
                     conn.execute("SET LOCAL lock_timeout = '10s'")
+                    # CREATE INDEX IF NOT EXISTS still takes table locks.
+                    # Acquire the schema barrier before touching any table.
+                    # Ordinary writers share the barrier across all tenants.
+                    if scope == "platform:schema":
+                        conn.execute("SELECT pg_advisory_xact_lock(382002)")
+                    else:
+                        conn.execute("SELECT pg_advisory_xact_lock_shared(382002)")
                     conn.execute(
                         "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                         (scope,),

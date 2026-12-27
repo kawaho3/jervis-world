@@ -92,3 +92,30 @@ def test_configuration_and_shutdown(tmp_path, monkeypatch):
     for url in ("mysql://localhost/db", "sqlite://", "sqlite:///:memory:"):
         with pytest.raises(ValueError):
             RepositoryDatabase(file, url=url)
+
+
+def test_concurrent_schema_startup_cannot_interleave_writes(databases):
+    first, second = databases
+    if first.pool is not None:
+        with first.transaction("f27:tenant"), second.pool.connection() as observer:
+            # A second writer can proceed, but index creation must wait.
+            assert observer.execute(
+                "SELECT pg_try_advisory_xact_lock_shared(382002) AS ok"
+            ).fetchone()["ok"]
+            assert not observer.execute(
+                "SELECT pg_try_advisory_xact_lock(382002) AS ok"
+            ).fetchone()["ok"]
+        with first.transaction("platform:schema"), second.pool.connection() as observer:
+            assert not observer.execute(
+                "SELECT pg_try_advisory_xact_lock_shared(382002) AS ok"
+            ).fetchone()["ok"]
+    else:
+        import sqlite3
+        from contextlib import closing
+
+        with (
+            first.transaction("platform:schema"),
+            closing(sqlite3.connect(second.path, timeout=0)) as observer,
+            pytest.raises(sqlite3.OperationalError, match="locked"),
+        ):
+            observer.execute("BEGIN IMMEDIATE")
