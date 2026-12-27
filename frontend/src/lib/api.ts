@@ -139,6 +139,31 @@ const resolveApiUrl = (path: string): string => {
   return url;
 };
 
+/** Keep the platform token separate from the server-wide bearer credential. */
+export const platformFetch = async (
+  path: string,
+  init: RequestInit = {},
+): Promise<Response> => {
+  const prefix = '/api/v2/jervis_world/';
+  if (!path.startsWith(prefix) || !new URL(path, 'https://local.invalid').pathname.startsWith(prefix)) {
+    throw new Error('Invalid platform request path');
+  }
+  const url = resolveApiUrl(path);
+  const headers = new Headers(init.headers);
+  const serverKey = getApiKey();
+  const token = headers.get('Authorization');
+  if (serverKey) {
+    if (token) {
+      if (!token.startsWith('Bearer ') || headers.has('X-API-Key')) {
+        throw new Error('Expected one platform bearer token');
+      }
+      headers.set('X-API-Key', token.slice(7));
+    }
+    headers.set('Authorization', `Bearer ${serverKey}`);
+  }
+  return fetch(url, { ...init, headers, redirect: 'error' });
+};
+
 export const apiFetch = async (
   path: string,
   init: RequestInit = {},

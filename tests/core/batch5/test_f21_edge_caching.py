@@ -234,3 +234,47 @@ def test_f21_singleflight_coalescer_caches_value() -> None:
     assert val_3 == "computed-value"
     assert shared_3 is False
     assert calls == 2
+
+
+def test_namespace_boundaries_are_unambiguous() -> None:
+    from openjarvis.core.batch5.f21_edge_caching import compute_cache_key_hash
+
+    pairs = [("a:b", "c"), ("a", "b:c"), ("v2@a", "b:c"), ("v2@a:b", "c")]
+    assert len({compute_cache_key_hash(*pair) for pair in pairs}) == len(pairs)
+
+
+def test_invalidation_detaches_running_producer() -> None:
+    cache = SingleflightCoalescer()
+
+    def old_read() -> str:
+        # A change arrives between reading the value and publishing it.
+        cache.invalidate("page")
+        return "stale"
+
+    assert cache.do("page", 60, old_read)[0] == "stale"
+    assert cache.do("page", 60, lambda: "current") == ("current", False, 1)
+
+
+def test_invalidated_producer_cannot_overwrite_replacement() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    cache = SingleflightCoalescer()
+    barrier = Barrier(2, timeout=5)
+
+    def old_read() -> str:
+        barrier.wait()
+        barrier.wait()
+        return "old"
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        old = workers.submit(cache.do, "page", 60, old_read)
+        barrier.wait()
+        cache.invalidate("page")
+        fresh = workers.submit(cache.do, "page", 60, lambda: "fresh")
+        try:
+            assert fresh.result(timeout=2) == ("fresh", False, 1)
+        finally:
+            barrier.wait()
+        assert old.result(timeout=2) == ("old", False, 1)
+    assert cache.do("page", 60, lambda: "unexpected") == ("fresh", True, 1)

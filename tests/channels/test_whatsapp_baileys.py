@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 from io import StringIO
 from unittest.mock import MagicMock, patch
@@ -118,6 +119,29 @@ class TestConnectDisconnect:
         with patch("shutil.which", return_value=None):
             ch.connect()
             assert ch.status() == ChannelStatus.ERROR
+
+    @pytest.mark.parametrize(
+        "install_error",
+        [
+            subprocess.CalledProcessError(1, ["npm", "install", "--production"]),
+            FileNotFoundError("npm not installed"),
+        ],
+        ids=["install-failed", "npm-missing"],
+    )
+    def test_connect_sets_error_if_npm_cannot_install(self, tmp_path, install_error):
+        ch = WhatsAppBaileysChannel()
+        ch._runtime_dir = tmp_path
+        with (
+            patch("shutil.which", return_value="/usr/bin/node"),
+            patch("subprocess.run", side_effect=install_error) as install,
+            patch("subprocess.Popen") as launch,
+        ):
+            ch.connect()
+
+        install.assert_called_once()
+        launch.assert_not_called()
+        assert ch.status() is ChannelStatus.ERROR
+        assert ch._process is None
 
     def test_disconnect_terminates_process(self):
         ch = WhatsAppBaileysChannel()

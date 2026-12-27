@@ -57,7 +57,13 @@ class EdgeCacheBenchmarkUpdateRequest(BaseModel):
 
 def compute_cache_key_hash(cache_namespace: str, cache_key: str) -> str:
     """Compute a deterministic SHA-256 hash for a namespaced edge cache key."""
-    material = f"{cache_namespace}:{cache_key}".encode("utf-8")
+    # Keep existing simple namespaces stable. Reserve the version prefix so
+    # no legacy namespace can be mistaken for a structured key.
+    if ":" in cache_namespace or cache_namespace.startswith("v2@"):
+        pair = json.dumps([cache_namespace, cache_key], separators=(",", ":"))
+        material = ("v2@" + pair).encode("utf-8")
+    else:
+        material = f"{cache_namespace}:{cache_key}".encode("utf-8")
     return hashlib.sha256(material).hexdigest()
 
 
@@ -131,8 +137,8 @@ class SingleflightCoalescer:
 
         Returns ``(value, shared_or_cached, coalesced_count)``.
         """
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             cached = self._cache.get(key)
             if cached is not None:
                 expires_at, value = cached
@@ -159,21 +165,26 @@ class SingleflightCoalescer:
             value = fn()
             flight.result = value
             with self._lock:
-                self._cache[key] = (time.monotonic() + ttl_seconds, value)
-                self._inflight.pop(key, None)
+                if self._inflight.get(key) is flight:
+                    if ttl_seconds > 0:
+                        self._cache[key] = (time.monotonic() + ttl_seconds, value)
+                    del self._inflight[key]
                 total = flight.waiters
             return value, False, total
         except BaseException as exc:
             flight.error = exc
             with self._lock:
-                self._inflight.pop(key, None)
+                if self._inflight.get(key) is flight:
+                    del self._inflight[key]
             raise
         finally:
             flight.event.set()
 
     def invalidate(self, key: str) -> None:
+        """Detach the old flight without stranding its existing waiters."""
         with self._lock:
             self._cache.pop(key, None)
+            self._inflight.pop(key, None)
 
 
 class EdgeCachingRepository:
