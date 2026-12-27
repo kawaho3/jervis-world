@@ -24,3 +24,6 @@ CREATE TABLE IF NOT EXISTS jervis_world_ai_routing_traces_f10 (
 
 CREATE INDEX IF NOT EXISTS idx_f10_tenant_updated
     ON jervis_world_ai_routing_traces_f10 (tenant_id, updated_at);
+
+-- Only repository initialization records a completed data upgrade.
+CREATE TABLE IF NOT EXISTS jw_f10_upgrade (revision INTEGER PRIMARY KEY);

@@ -22,6 +22,7 @@ from openjarvis.core.batch1._shared import (
 from openjarvis.core.platform_auth import sha256_hex
 from openjarvis.core.platform_database import (
     RepositoryDatabase,
+    Transaction,
     database_for,
 )
 
@@ -167,6 +168,46 @@ class UnifiedRouterDLPRepository:
         self._degraded_tenants: set[str] = set()
         with self._db.transaction("platform:schema") as conn:
             conn.executescript(_SCHEMA_SQL)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS jw_f10_upgrade "
+                "(revision INTEGER PRIMARY KEY);"
+            )
+            if (
+                conn.execute("SELECT 1 FROM jw_f10_upgrade WHERE revision=1").fetchone()
+                is None
+            ):
+                self._upgrade_storage(conn)
+                conn.execute("INSERT INTO jw_f10_upgrade (revision) VALUES (1)")
+
+    @staticmethod
+    def _upgrade_storage(conn: Transaction) -> None:
+        """Scrub existing rows once under the transactional schema barrier."""
+        cursor = None
+        while True:
+            rows = conn.execute(
+                f"SELECT * FROM {ENTITY_F10} "
+                + ("" if cursor is None else "WHERE id > ? ")
+                + "ORDER BY id LIMIT 100",
+                () if cursor is None else (cursor,),
+            ).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                cursor = row["id"]
+                safe = _safe_record(row)
+                if safe["payload_json"] != row["payload_json"]:
+                    original = canonical_json(json.loads(row["payload_json"]))
+                    if not hmac.compare_digest(
+                        sha256_hex(original), row["payload_hash"]
+                    ):
+                        raise Batch01ConflictError(
+                            "Cannot upgrade an inconsistent routing record"
+                        )
+                    conn.execute(
+                        f"UPDATE {ENTITY_F10} SET payload_json=? "
+                        "WHERE id=? AND tenant_id=?",
+                        (safe["payload_json"], row["id"], row["tenant_id"]),
+                    )
 
     def is_tenant_degraded(self, tenant_id: str) -> bool:
         with self._lock:
