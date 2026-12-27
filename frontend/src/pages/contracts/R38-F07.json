@@ -1,0 +1,15 @@
+{
+  "create": {
+    "model": "local",
+    "messages": [
+      {
+        "role": "user",
+        "content": "hello"
+      }
+    ]
+  },
+  "update": {
+    "status": "ARCHIVED"
+  },
+  "instructions": "Create a trace preview. Use the chat/completions API for live inference."
+}
