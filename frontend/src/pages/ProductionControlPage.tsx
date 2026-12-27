@@ -1,3 +1,4 @@
+import { BudgetReservations } from './BudgetReservations';
 import { contractFor, FeatureRequestEditor } from './FeatureRequestEditor';
 import { platformFetch } from '../lib/api';
 import {
@@ -347,6 +348,8 @@ export function ProductionControlPage() {
   const [records, setRecords] = useState<ControlRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [holdId, setHoldId] = useState<string | null>(null);
+  useEffect(() => setHoldId(null), [apiToken, activeCode]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -1062,6 +1065,12 @@ export function ProductionControlPage() {
             </div>
           </div>
 
+          {activeFeature.code === 'R38-F04' && holdId && records.some(r => r.id === holdId) && (
+            <BudgetReservations key={holdId} endpoint={activeFeature.endpoint}
+              budgetId={holdId} token={apiToken} refresh={() => loadRecords(activeFeature)}
+              close={() => setHoldId(null)} />
+          )}
+
           {/* Create / Edit Form */}
           {editorMode !== 'closed' && (
             nativeContract ? (
@@ -1415,6 +1424,12 @@ export function ProductionControlPage() {
                                 </>
                               ) : (
                                 <>
+                                  {activeFeature.code === 'R38-F04' && (
+                                    <button type="button" className="px-2 py-1 text-xs underline"
+                                      onClick={() => { closeEditor(); setHoldId(record.id); }}>
+                                      View holds
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => openEditForm(record)}

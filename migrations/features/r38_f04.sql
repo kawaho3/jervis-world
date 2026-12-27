@@ -44,3 +44,7 @@ CREATE TABLE IF NOT EXISTS jw_f04_holds (
     settled_at DOUBLE PRECISION,
     PRIMARY KEY (tenant_id, budget_id, request_key)
 );
+
+CREATE INDEX IF NOT EXISTS idx_f04_pending_by_budget
+    ON jw_f04_holds (tenant_id, budget_id, created_at, request_key)
+    WHERE measured IS NULL;

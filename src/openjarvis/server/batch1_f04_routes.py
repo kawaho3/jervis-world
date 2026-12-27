@@ -277,6 +277,33 @@ def _build_subrouter(prefix: str) -> APIRouter:
             )
         return {"deleted": True, "id": item_id, "ledger_preserved": True}
 
+    @sub.get("/{item_id}/reservations/pending")
+    def pending_reservations(
+        request: Request,
+        response: Response,
+        item_id: str,
+        limit: int = Query(50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        """Page holds for a writer. Pass next_after in X-Reservation-After.
+
+        Confirm provider usage before settling with the original key. Only
+        report zero when the provider confirms that no usage was incurred.
+        """
+        principal = _authenticate(request, required_role="writer")
+        headers = {"Cache-Control": "no-store"}
+        response.headers.update(headers)
+        try:
+            return _repo(request).pending_reservations(
+                tenant_id=principal.tenant_id,
+                item_id=item_id,
+                limit=limit,
+                after=request.headers.get("X-Reservation-After"),
+            )
+        except LookupError as exc:
+            raise HTTPException(404, detail=str(exc), headers=headers) from exc
+        except Batch01ValidationError as exc:
+            raise HTTPException(400, detail=str(exc), headers=headers) from exc
+
     @sub.post("/{item_id}/reservations/{operation}")
     def reservation(
         request: Request,

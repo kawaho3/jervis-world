@@ -21,6 +21,54 @@ from openjarvis.server.auth_middleware import AuthMiddleware
 from openjarvis.server.platform_routes import install_platform
 
 
+def check_budget_recovery(page, context, url, server_key, key, second):
+    headers = {"Authorization": "Bearer " + server_key, "X-API-Key": key}
+    reservations = url + "/reservations"
+    for ref in ("charge", "cancel"):
+        result = context.request.post(
+            reservations + "/reserve",
+            headers={**headers, "Idempotency-Key": ref},
+            data={"tokens": 40},
+        )
+        assert result.status == 200
+    denied = context.request.get(
+        reservations + "/pending", headers={**headers, "X-API-Key": second}
+    )
+    assert denied.status == 404
+    page.get_by_role("button", name="View holds").click()
+    panel = page.get_by_role("region", name="Budget reservations")
+    expect(panel.get_by_text("1 used · 80 held · 219 unreserved")).to_be_visible()
+    for count, label in ((18, "Settle usage"), (0, "Release unused hold")):
+        panel.get_by_role("button", name="Reconcile").first.click()
+        field = panel.get_by_label("Measured tokens")
+        field.fill("41")
+        expect(panel.get_by_role("alert")).to_be_visible()
+        field.fill(str(count))
+        confirm = panel.get_by_label("I verified usage with the provider")
+        button = panel.get_by_role("button", name=label)
+        expect(button).to_be_disabled()
+        confirm.check()
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url == reservations + "/settle"
+        ) as result:
+            button.click()
+        assert result.value.status == 200
+        expect(
+            panel.get_by_text(
+                "19 used · 40 held · 241 unreserved"
+                if count
+                else "19 used · 0 held · 281 unreserved"
+            )
+        ).to_be_visible()
+    expect(panel.get_by_text("No outstanding holds on this page.")).to_be_visible()
+    page.get_by_role("button", name="Close holds").click()
+    page.get_by_role("button", name="View holds").click()
+    expect(panel.get_by_text("19 used · 0 held · 281 unreserved")).to_be_visible()
+    check = context.request.get(url, headers=headers)
+    assert check.status == 200
+    assert check.json()["item"]["consumed_tokens"] == 19
+
+
 def run(numbers):
     with TemporaryDirectory() as tmp, patch.dict(os.environ), socket.socket() as sock:
         root = Path(tmp)
@@ -144,6 +192,10 @@ def run(numbers):
                         )
                         saved = refreshed.json()
                         assert (saved.get("item") or saved["record"])["version"] == 2
+                        if number == 4:
+                            check_budget_recovery(
+                                page, context, url, server_key, key, second
+                            )
                         print(
                             f"F{number:02d} passed write and isolation checks",
                             flush=True,

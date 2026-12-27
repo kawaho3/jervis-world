@@ -69,6 +69,9 @@ CREATE TABLE IF NOT EXISTS jw_f04_holds (
     settled_at DOUBLE PRECISION,
     PRIMARY KEY (tenant_id, budget_id, request_key)
 );
+CREATE INDEX IF NOT EXISTS idx_f04_pending_by_budget
+    ON jw_f04_holds (tenant_id, budget_id, created_at, request_key)
+    WHERE measured IS NULL;
 """
 
 
@@ -114,7 +117,7 @@ def _pending(conn: Transaction, tenant: str, budget: str) -> int:
 
 
 class TokenBudgetRepository:
-    """SQLite WAL repository for token budgets with append-only usage ledger."""
+    """Transactional repository for token budgets with append-only usage ledger."""
 
     def __init__(self, db_path: RepositoryDatabase | Path | str | None = None) -> None:
         self._db = database_for(db_path)
@@ -346,6 +349,67 @@ class TokenBudgetRepository:
                 (now, item_id, tenant_id),
             )
             return True
+
+    def pending_reservations(
+        self,
+        *,
+        tenant_id: str,
+        item_id: str,
+        limit: int = 50,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """List unsettled work without releasing possibly billable capacity.
+
+        An existing key remains a valid cursor after settlement. Each page
+        and its balance use the same snapshot. A new pass starts from the
+        beginning to account for holds opened during a reconciliation.
+        """
+        if not 1 <= limit <= 200:
+            raise Batch01ValidationError("Invalid page size")
+        scope = (tenant_id, item_id)
+        with self._db.transaction() as conn:
+            budget = conn.execute(
+                f"SELECT budget_tokens,consumed_tokens,status FROM {ENTITY_F04} "
+                "WHERE tenant_id=? AND id=? AND status <> 'DELETED'",
+                scope,
+            ).fetchone()
+            if budget is None:
+                raise LookupError("Unknown budget")
+            suffix = ""
+            parameters: list[Any] = list(scope)
+            if after is not None:
+                if not 1 <= len(after) <= 256:
+                    raise Batch01ValidationError("Invalid reservation cursor")
+                cursor = conn.execute(
+                    "SELECT created_at FROM jw_f04_holds WHERE tenant_id=? "
+                    "AND budget_id=? AND request_key=?",
+                    (*scope, after),
+                ).fetchone()
+                if cursor is None:
+                    raise Batch01ValidationError("Invalid reservation cursor")
+                suffix = " AND (created_at,request_key) > (?,?)"
+                parameters.extend((cursor["created_at"], after))
+            rows = conn.execute(
+                "SELECT request_key,reserved,created_at FROM jw_f04_holds "
+                "WHERE tenant_id=? AND budget_id=? AND measured IS NULL"
+                + suffix
+                + " ORDER BY created_at,request_key LIMIT ?",
+                (*parameters, limit + 1),
+            ).fetchall()
+            held = _pending(conn, tenant_id, item_id)
+            return {
+                "budget_id": item_id,
+                "status": budget["status"],
+                "consumed_tokens": budget["consumed_tokens"],
+                "held_tokens": held,
+                "unreserved_tokens": (
+                    budget["budget_tokens"] - budget["consumed_tokens"] - held
+                ),
+                "items": [dict(row) for row in rows[:limit]],
+                "next_after": rows[limit - 1]["request_key"]
+                if len(rows) > limit
+                else None,
+            }
 
     def reservation(
         self, *, tenant_id: str, item_id: str, key: str, tokens: int, settle: bool
