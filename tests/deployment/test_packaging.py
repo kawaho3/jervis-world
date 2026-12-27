@@ -55,6 +55,30 @@ def test_security_patch_python_floor_and_intel_mac_speech_wheels() -> None:
     assert constraint in extras["speech"]
 
 
+def test_intel_mac_speech_has_locked_wheels_for_supported_python() -> None:
+    from urllib.parse import urlsplit
+
+    from packaging.utils import parse_wheel_filename
+
+    locked = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    supported = {"cp311", "cp312", "cp313"}
+    available = set()
+    for package in locked["package"]:
+        if package["name"] != "onnxruntime":
+            continue
+        for wheel in package["wheels"]:
+            name = Path(urlsplit(wheel["url"]).path).name
+            _, _, _, tags = parse_wheel_filename(name)
+            for tag in tags:
+                if (
+                    tag.platform.startswith("macosx_")
+                    and tag.platform.endswith(("_x86_64", "_universal2"))
+                    and tag.abi in {tag.interpreter, "abi3", "none"}
+                ):
+                    available.add(tag.interpreter)
+    assert supported <= available, f"Missing wheels {supported - available}"
+
+
 def test_openjarvis_rust_lives_in_uv_dependency_group() -> None:
     group = _pyproject()["dependency-groups"]["desktop-native"]
     assert any("openjarvis-rust" in dep for dep in group)
