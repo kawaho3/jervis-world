@@ -157,7 +157,7 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --locked --python 3.13 --extra dev --extra server
-          .venv/bin/python scripts/ci/run_pytest_json.py --output /tmp/pg-report.json -- tests/core/test_platform_store.py
+          .venv/bin/python scripts/ci/run_pytest_json.py --output /tmp/pg-report.json -- tests/core/test_platform_store.py tests/core/test_platform_database.py tests/core/test_platform_repositories
           node scripts/ci/verify-pr-evidence.mjs --test-report /tmp/pg-report.json
 
       - name: Run pytest with canonical JSON report

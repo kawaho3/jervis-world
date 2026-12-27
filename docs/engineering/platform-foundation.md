@@ -30,13 +30,20 @@ no installed features provides the UI shell without the feature API.
    database path. They use a request-scoped engine and the same quota table.
    Each handler must also enforce its operation's
    role and verify the resource owner before use.
-4. For PostgreSQL coordination set `DATABASE_URL` to a PostgreSQL URL with
+4. For PostgreSQL set `DATABASE_URL` to a PostgreSQL URL with
    database name, authenticated role and verified TLS. An explicit SQLite
    URL is also supported. Without this variable the coordination tables use
    the platform file. A malformed URL or failed connection stops startup.
-   All workers must share the same coordination store. The current auth
-   repository and feature repositories still use SQLite. A PostgreSQL URL
-   alone does not enable horizontally distributed tenant data.
+   All workers must share the same database. The auth guard and synchronous
+   repositories using `feature_repository` share a pool of up to eight
+   connections per process in addition to the async coordination engine.
+   Provision credentials with `SQLiteAuthRepository()` in the same environment.
+   Supplying a file path explicitly selects local storage. Check each feature
+   for adoption before scaling out. Legacy repositories can still open local
+   files. Switching URLs does not transfer credentials or state. Freeze writes,
+   back up both stores, transfer and verify keys, memberships and feature rows
+   before switching all workers. Restore the previous URL and snapshot together
+   if revocation, isolation or row-count checks fail.
 
 ## State, retries and recovery
 
@@ -70,6 +77,38 @@ matched backups if the new revision is incompatible. Verify membership,
 revocation, replay keys, row counts and event offsets before resuming.
 Do not edit migration digests to force a deployment.
 
+## How to finish a feature branch
+
+1. Merge the current foundation into the existing feature branch. Keep other
+   features out of its diff. Identify the acceptance criteria in #15 or #16,
+   the regression in #43, and the downstream integration in #105.
+2. Reproduce the failure with an executable test. Use the public HTTP contract
+   with a writer, a reader, and a different tenant. Verify what was committed
+   after cancellation, conflict, rollback and replay. A response record does
+   not prove that a provider, collector or external policy service ran.
+3. For synchronous routes, use `feature_repository` and `database_for`. Lock
+   a stable feature and tenant scope in `db.transaction(scope)` before reading
+   the existing version or idempotency key. Keep all associated writes inside
+   that transaction. Read with `db.transaction()`. Bind values through the
+   driver. Never hold a transaction across an external call. Use a durable
+   outbox or a reservation with explicit recovery for that boundary.
+4. Add a test in `tests/core/test_platform_repositories/`. The
+   `exercise_feature` fixture applies the checked-in DDL and starts two ASGI
+   workers. Supply a valid request and a distinct payload for the same key.
+   Assert a single creation, replay, conflict, independent tenant write,
+   reader denial and immediate revocation. Inspect feature-specific state too.
+   Test the existing database upgrade separately. New installs alone do not
+   establish upgrade safety.
+5. Run both database lanes below. For UI changes run `npm test`,
+   `npx tsc --noEmit` and `npm run build` in `frontend`, then submit the
+   actual form in a browser. Check error, retry, stream interruption and
+   deep-link behavior. Exercise live providers only on approved endpoints.
+6. Update the PR with the failing case, file links, exact commands, test
+   counts and outstanding evidence. Include the head SHA for remote checks.
+   Do not carry forward green results after a push. Follow the review rules
+   in AGENTS.md. Leave the PR open if an acceptance criterion, required CI
+   run or review is missing.
+
 ## Verify the installed scope
 
 Run in a disposable checkout. Point `JW_TEST_DATABASE_URL` only at a disposable
@@ -78,9 +117,9 @@ for the SQLite run.
 
 ```sh
 uv sync --locked --extra dev --extra server
-.venv/bin/python scripts/ci/run_pytest_json.py --output /tmp/core.json -- tests/core/test_platform_{auth,routes,store}.py tests/server/test_auth_middleware.py tests/server/test_mcp_tools_cache.py tests/ci tests/security/test_dependency_audit_gate.py -q
+.venv/bin/python scripts/ci/run_pytest_json.py --output /tmp/core.json -- tests/core/test_platform_{auth,routes,store,database}.py tests/core/test_platform_repositories tests/server/test_auth_middleware.py tests/server/test_mcp_tools_cache.py tests/ci tests/security/test_dependency_audit_gate.py -q
 node scripts/ci/verify-pr-evidence.mjs --test-report /tmp/core.json
-.venv/bin/python scripts/ci/run_pytest_json.py --output /tmp/pg-report.json -- tests/core/test_platform_store.py
+.venv/bin/python scripts/ci/run_pytest_json.py --output /tmp/pg-report.json -- tests/core/test_platform_store.py tests/core/test_platform_database.py tests/core/test_platform_repositories
 node scripts/ci/verify-pr-evidence.mjs --test-report /tmp/pg-report.json
 ```
 
