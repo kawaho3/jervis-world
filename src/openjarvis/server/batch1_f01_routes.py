@@ -99,6 +99,23 @@ def _create_decision(
 def _build_subrouter(prefix: str) -> APIRouter:
     sub = APIRouter(prefix=prefix, tags=["batch1-f01-model-router"])
 
+    @sub.post("/{item_id}/dispatch/reconcile")
+    def reconcile(item_id: str, request: Request):
+        """Quarantine an abandoned request. Never replay a possible provider charge."""
+        principal = _authenticate(request, "writer")
+        repo = _repo(request)
+        row = repo.get_by_id(item_id)
+        if row is None or row["tenant_id"] != principal.tenant_id:
+            raise HTTPException(404, "Unknown route")
+        if row["status"] != "UNCERTAIN":
+            try:
+                repo.dispatch_transition(
+                    principal.tenant_id, item_id, row["version"], "UNCERTAIN"
+                )
+            except Batch01ConflictError as exc:
+                raise HTTPException(409, detail=str(exc)) from exc
+        return {"route_id": item_id, "status": "UNCERTAIN"}
+
     @sub.post("/{item_id}/dispatch")
     async def dispatch(item_id: str, request: Request):
         principal = await asyncio.to_thread(_authenticate, request, "writer")

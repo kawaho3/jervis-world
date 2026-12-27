@@ -316,8 +316,8 @@ class LearnedRouterRepository:
                 return None
             if str(existing["tenant_id"]) != tenant_id:
                 raise PermissionError("Cross-tenant update forbidden.")
-            if existing["status"] == "DISPATCHING":
-                raise Batch01ConflictError("Dispatch in progress")
+            if existing["status"] in {"DISPATCHING", "UNCERTAIN"}:
+                raise Batch01ConflictError("Dispatch has no confirmed outcome")
             current_ver = int(existing["version"])
             if current_ver != payload.expected_version:
                 raise Batch01ConflictError(
@@ -364,8 +364,8 @@ class LearnedRouterRepository:
                 return None
             if str(existing["tenant_id"]) != tenant_id:
                 return False
-            if existing["status"] == "DISPATCHING":
-                raise Batch01ConflictError("Dispatch in progress")
+            if existing["status"] in {"DISPATCHING", "UNCERTAIN"}:
+                raise Batch01ConflictError("Dispatch has no confirmed outcome")
             conn.execute(
                 f"DELETE FROM {ENTITY_F01} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
@@ -401,13 +401,23 @@ class LearnedRouterRepository:
                 if row["status"] != "DISPATCHING" or status not in {
                     "COMPLETED",
                     "DEGRADED",
+                    "UNCERTAIN",
                 }:
                     raise Batch01ConflictError("No active dispatch")
-                conn.execute(
+                if status == "UNCERTAIN":
+                    payload = RouteCreateRequest.model_validate_json(
+                        row["payload_json"]
+                    )
+                    deadline = row["updated_at"] + payload.max_latency_ms / 1000 + 30
+                    if time.time() < deadline:
+                        raise Batch01ConflictError("Dispatch deadline has not elapsed")
+                change = conn.execute(
                     "UPDATE jw_f01_dispatches SET outcome=?,elapsed_ms=? "
-                    "WHERE tenant_id=? AND route_id=?",
+                    "WHERE tenant_id=? AND route_id=? AND outcome='DISPATCHING'",
                     (status, elapsed, tenant, item),
                 )
+                if change.rowcount != 1:
+                    raise Batch01ConflictError("Dispatch claim does not match")
             digest = sha256_hex(
                 canonical_json([row["audit_checksum"], status, version + 1, elapsed])
             )

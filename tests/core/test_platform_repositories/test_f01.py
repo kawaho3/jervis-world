@@ -92,3 +92,52 @@ def test_configured_engine_dispatch_only_once(tmp_path, monkeypatch):
     finally:
         engine._client.close()
         auth.close()
+
+
+def test_orphaned_claim_is_quarantined_without_redelivery(
+    repository_db, exercise_feature
+):
+    import pytest
+
+    from openjarvis.core.batch1._shared import Batch01ConflictError
+    from openjarvis.core.batch1.f01_learned_router import (
+        ENTITY_F01,
+        LearnedRouterRepository,
+    )
+
+    def inspect(client, headers, response):
+        item = response["item"]
+        owner, key = item["tenant_id"], item["id"]
+        path = f"{ROUTE_PREFIX}/{key}"
+        url = path + "/dispatch/reconcile"
+        repo = LearnedRouterRepository(repository_db)
+        assert client.post(url).status_code == 401
+        assert client.post(url, headers=headers).status_code == 409
+        repo.dispatch_transition(owner, key, 1, "DISPATCHING")
+        assert client.post(url, headers=headers).status_code == 409
+        with repository_db.transaction("f01:" + owner) as conn:
+            conn.execute(
+                f"UPDATE {ENTITY_F01} SET updated_at=updated_at-200 WHERE id=?", (key,)
+            )
+        for _ in range(2):
+            result = client.post(url, headers=headers)
+            assert result.status_code == 200
+            assert result.json() == {"route_id": key, "status": "UNCERTAIN"}
+        row = repo.get_by_id(key)
+        assert row["version"] == 3 and row["status"] == "UNCERTAIN"
+        assert client.delete(path, headers=headers).status_code == 409
+        with pytest.raises(Batch01ConflictError):
+            repo.dispatch_transition(owner, key, 2, "COMPLETED", 50)
+        with pytest.raises(Batch01ConflictError):
+            repo.dispatch_transition(owner, key, 3, "DISPATCHING")
+        with repository_db.transaction() as conn:
+            assert (
+                conn.execute(
+                    "SELECT outcome FROM jw_f01_dispatches WHERE route_id=?", (key,)
+                ).fetchone()["outcome"]
+                == "UNCERTAIN"
+            )
+
+    exercise_feature(
+        1, ROUTE_PREFIX, {"query": "hello"}, {"query": "different"}, inspect=inspect
+    )
