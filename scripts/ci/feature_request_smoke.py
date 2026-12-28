@@ -1,5 +1,6 @@
 """Exercise installed request editors against real local storage and ASGI."""
 
+import json
 import os
 import secrets
 import socket
@@ -95,6 +96,12 @@ def run(numbers):
                             "textbox", name="Request JSON", exact=True
                         )
                         expect(editor).to_be_visible()
+                        if number == 2:
+                            # Validate the real form and SSRF guard without depending
+                            # on DNS for the documentation-only example hostname.
+                            payload = json.loads(editor.input_value())
+                            payload["server_url"] = "https://1.1.1.1/mcp"
+                            editor.fill(json.dumps(payload))
                         with page.expect_response(
                             lambda r: (
                                 r.request.method == "POST"
@@ -111,7 +118,9 @@ def run(numbers):
                             response.text()[:180],
                         )
                         data = response.json()
-                        item = data.get("item") or data["record"]
+                        item = (
+                            data if number == 2 else data.get("item") or data["record"]
+                        )
                         url = response.url + "/" + item["id"]
                         other = context.request.get(
                             url,
@@ -143,7 +152,15 @@ def run(numbers):
                             },
                         )
                         saved = refreshed.json()
-                        assert (saved.get("item") or saved["record"])["version"] == 2
+                        updated = (
+                            saved
+                            if number == 2
+                            else saved.get("item") or saved["record"]
+                        )
+                        assert updated["version"] == 2
+                        if number == 2:
+                            assert updated["status"] == "QUARANTINED"
+                            assert updated["id"] == item["id"]
                         print(
                             f"F{number:02d} passed write and isolation checks",
                             flush=True,
