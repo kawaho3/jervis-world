@@ -87,7 +87,26 @@ def run(numbers):
                         page.locator("input[type=password]").first.fill(key)
                         if batch == 12:
                             page.locator("input[type=password]").first.press("Enter")
-                        page.locator(f"#tab-R38-F{number:02d}").click()
+                        tab = page.locator(f"#tab-R38-F{number:02d}")
+                        if number == 2:
+                            # Initial health and list requests both use the shared
+                            # credential and tenant quota. Confirm they have completed
+                            # before opening the editor on this new server.
+                            endpoint = (
+                                base + "/api/v2/jervis_world/"
+                                "centralized-mcp-gateway-tool-scanner"
+                            )
+                            with (
+                                page.expect_response(endpoint) as listing,
+                                page.expect_response(endpoint + "/health") as health,
+                            ):
+                                tab.click()
+                            assert health.value.status == 200
+                            assert health.value.json()["db_ok"] is True
+                            assert listing.value.status == 200
+                            assert isinstance(listing.value.json()["items"], list)
+                        else:
+                            tab.click()
                         if batch in (1, 2):
                             page.get_by_role(
                                 "button", name="New Record", exact=True
@@ -102,6 +121,8 @@ def run(numbers):
                             payload = json.loads(editor.input_value())
                             payload["server_url"] = "https://1.1.1.1/mcp"
                             editor.fill(json.dumps(payload))
+                            editor.blur()
+                            expect(editor).to_have_value(json.dumps(payload))
                         with page.expect_response(
                             lambda r: (
                                 r.request.method == "POST"
@@ -117,6 +138,9 @@ def run(numbers):
                             response.status,
                             response.text()[:180],
                         )
+                        if number == 2:
+                            assert response.url == endpoint
+                            assert response.request.post_data_json == payload
                         data = response.json()
                         item = (
                             data if number == 2 else data.get("item") or data["record"]
@@ -130,6 +154,17 @@ def run(numbers):
                             },
                         )
                         assert other.status in (403, 404)
+                        if number == 2:
+                            # A different tenant must also be unable to mutate it.
+                            denied = context.request.put(
+                                url,
+                                data={"status": "QUARANTINED", "expected_version": 1},
+                                headers={
+                                    "Authorization": "Bearer " + server_key,
+                                    "X-API-Key": second,
+                                },
+                            )
+                            assert denied.status in (403, 404)
                         page.locator('button[aria-label^="Edit "]').first.click()
                         with page.expect_response(
                             lambda r: (
@@ -172,7 +207,12 @@ def run(numbers):
             server.should_exit = True
             runner.join(timeout=10)
             if runner.is_alive():
-                raise RuntimeError("server failed to stop")
+                # Retain the failing Playwright assertion instead of replacing
+                # it with a secondary shutdown error.
+                failure = sys.exception()
+                if failure is None:
+                    raise RuntimeError("server failed to stop")
+                failure.add_note("Control server also failed to stop")
 
 
 if __name__ == "__main__":
