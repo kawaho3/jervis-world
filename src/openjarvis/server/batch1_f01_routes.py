@@ -121,6 +121,19 @@ def _local_endpoint(engine: Any, provider: str) -> bool:
 def _build_subrouter(prefix: str) -> APIRouter:
     sub = APIRouter(prefix=prefix, tags=["batch1-f01-model-router"])
 
+    @sub.get("/dispatch/unresolved")
+    def unresolved(
+        request: Request,
+        response: Response,
+        after: str = Query("", max_length=128),
+        limit: int = Query(50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        principal = _authenticate(request, "writer")
+        response.headers["Cache-Control"] = "no-store"
+        return _repo(request).unresolved_dispatches(
+            principal.tenant_id, after=after, limit=limit
+        )
+
     @sub.post("/{item_id}/dispatch/reconcile")
     def reconcile(item_id: str, request: Request):
         """Quarantine an abandoned request. Never replay a possible provider charge."""

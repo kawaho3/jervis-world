@@ -35,6 +35,7 @@ import {
   ROUTE_STATUSES,
   routeCreatePayload,
   routeDisplayStatus,
+  routeSubmission,
   routeIsLocked,
   routeRecordPresentation,
   routeStatus,
@@ -401,6 +402,10 @@ export function ProductionControlPage() {
 
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const activeRequestRef = useRef(0);
+  const pendingRoute = useRef<ReturnType<typeof routeSubmission> | null>(null);
+  useEffect(() => {
+    pendingRoute.current = null;
+  }, [apiToken]);
 
   const activeFeature = useMemo<FeatureDefinition>(() => {
     return FEATURES.find((feature) => feature.code === activeCode) ?? FEATURES[0];
@@ -537,6 +542,7 @@ export function ProductionControlPage() {
   }, [activeFeature, loadRecords]);
 
   const openCreateForm = () => {
+    pendingRoute.current = null;
     setFormError(null);
     setError(null);
     setSuccessMessage(null);
@@ -553,6 +559,7 @@ export function ProductionControlPage() {
   };
 
   const openEditForm = (record: ControlRecord) => {
+    pendingRoute.current = null;
     setFormError(null);
     setError(null);
     setSuccessMessage(null);
@@ -570,6 +577,7 @@ export function ProductionControlPage() {
   };
 
   const closeEditor = () => {
+    pendingRoute.current = null;
     setEditorMode('closed');
     setEditingRecordId(null);
     setFormError(null);
@@ -642,7 +650,11 @@ export function ProductionControlPage() {
 
     try {
       if (editorMode === 'create') {
-        const idempotencyKey = crypto.randomUUID();
+        if (isRouter) {
+          pendingRoute.current = routeSubmission(pendingRoute.current, createPayload);
+        }
+        const idempotencyKey =
+          isRouter && pendingRoute.current ? pendingRoute.current.key : crypto.randomUUID();
         const response = await platformFetch(activeFeature.endpoint, {
           method: 'POST',
           headers: buildAuthHeaders(apiToken, {

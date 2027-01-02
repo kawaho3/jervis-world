@@ -499,3 +499,115 @@ def test_local_only_checks_the_configured_endpoint_before_claiming(env):
     state.engine._host = "http://127.0.0.1:8000"
     assert client.post(url, headers=headers).status_code == 200
     assert calls == [payload["query"]]
+
+
+def test_dispatch_recovery_is_scoped_paged_and_excludes_prompts(env):
+    client = env["client"]
+    admin = _hdr(env["alpha_admin"])
+    endpoint = f"{F01_PREFIX}/dispatch/unresolved"
+    first, second, other, completed = [
+        client.post(
+            F01_PREFIX,
+            headers=_hdr(env[actor], key),
+            json={"query": "sensitive text", "priority": "cost"},
+        ).json()["item"]
+        for actor, key in (
+            ("alpha_admin", "unconfirmed"),
+            ("alpha_admin", "active"),
+            ("beta_admin", "other"),
+            ("alpha_admin", "done"),
+        )
+    ]
+    repo = client.app.state.batch1_f01_repo
+    for row in (first, second, other, completed):
+        repo.dispatch_transition(row["tenant_id"], row["id"], 1, "DISPATCHING")
+    repo.dispatch_transition(first["tenant_id"], first["id"], 2, "UNCERTAIN", 53)
+    repo.dispatch_transition(
+        completed["tenant_id"], completed["id"], 2, "COMPLETED", 10
+    )
+    assert client.get(endpoint).status_code == 401
+    assert client.get(endpoint, headers=_hdr(env["alpha_reader"])).status_code == 403
+    assert client.get(endpoint, headers=admin, params={"limit": 201}).status_code == 422
+    result = client.get(endpoint, headers=admin, params={"limit": 1})
+    assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+    page = result.json()
+    assert len(page["items"]) == 1 and page["next_cursor"]
+    next_page = client.get(
+        endpoint, headers=admin, params={"after": page["next_cursor"], "limit": 1}
+    ).json()
+    assert next_page["next_cursor"] is None
+    items = page["items"] + next_page["items"]
+    assert [i["route_id"] for i in items] == sorted([first["id"], second["id"]])
+    assert {i["request_key"]: i["status"] for i in items} == {
+        "unconfirmed": "UNCERTAIN",
+        "active": "DISPATCHING",
+    }
+    assert all(i["model"] == first["selected_model"] for i in items)
+    assert "sensitive text" not in json.dumps(items)
+    assert all("payload_json" not in i and "tenant_id" not in i for i in items)
+    assert repo.get_by_id(second["id"])["version"] == 2
+
+
+def test_deleted_dispatch_cannot_be_charged_again_after_restart(env):
+    client = env["client"]
+    headers = _hdr(env["alpha_admin"], "paid-request")
+    payload = {"query": "private content", "priority": "cost"}
+    item = client.post(F01_PREFIX, headers=headers, json=payload).json()["item"]
+    state = client.app.state
+    repo = state.batch1_f01_repo
+    repo.dispatch_transition(item["tenant_id"], item["id"], 1, "DISPATCHING")
+    repo.dispatch_transition(item["tenant_id"], item["id"], 2, "COMPLETED", 50)
+    url = f"{F01_PREFIX}/{item['id']}"
+    assert client.delete(url, headers=headers).status_code == 200
+    assert client.get(url, headers=headers).status_code == 404
+    state.batch1_f01_repo = router_core.LearnedRouterRepository(state.platform_db_path)
+    for path in (F01_PREFIX, F01_PREFIX + "/stream"):
+        replay = client.post(path, headers=headers, json=payload)
+        assert replay.status_code == 409
+        assert replay.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert client.get(F01_PREFIX, headers=headers).json()["count"] == 0
+    beta = _hdr(env["beta_admin"], "paid-request")
+    assert client.post(F01_PREFIX, headers=beta, json=payload).status_code == 201
+
+
+def test_retiring_dispatch_key_rolls_back_with_failed_delete(env, monkeypatch):
+    client = env["client"]
+    headers = _hdr(env["alpha_admin"], "atomic-retirement")
+    payload = {"query": "sample", "priority": "cost"}
+    item = client.post(F01_PREFIX, headers=headers, json=payload).json()["item"]
+    repo = client.app.state.batch1_f01_repo
+    tenant, route = item["tenant_id"], item["id"]
+    repo.dispatch_transition(tenant, route, 1, "DISPATCHING")
+    repo.dispatch_transition(tenant, route, 2, "COMPLETED", 50)
+    execute = router_core.Transaction.execute
+
+    def fail_delete(conn, sql, parameters=()):
+        if sql.startswith(f"DELETE FROM {router_core.ENTITY_F01} "):
+            raise RuntimeError("delete interrupted")
+        return execute(conn, sql, parameters)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(router_core.Transaction, "execute", fail_delete)
+        with pytest.raises(RuntimeError, match="delete interrupted"):
+            repo.delete(item_id=route, tenant_id=tenant)
+    assert repo.get_by_id(route)["status"] == "COMPLETED"
+    with repo._db.transaction() as conn:
+        assert conn.execute("SELECT 1 FROM jw_f01_retired_keys").fetchone() is None
+    assert repo.delete(item_id=route, tenant_id=tenant)
+    with repo._db.transaction() as conn:
+        keys = conn.execute("SELECT * FROM jw_f01_retired_keys").fetchall()
+    assert [dict(row) for row in keys] == [
+        {"tenant_id": tenant, "key_hash": router_core.sha256_hex("atomic-retirement")}
+    ]
+
+
+def test_undispatched_decision_does_not_retire_request_key(env):
+    client = env["client"]
+    headers = _hdr(env["alpha_admin"], "draft")
+    payload = {"query": "draft", "priority": "cost"}
+    first = client.post(F01_PREFIX, headers=headers, json=payload).json()["item"]
+    url = f"{F01_PREFIX}/{first['id']}"
+    assert client.delete(url, headers=headers).status_code == 200
+    second = client.post(F01_PREFIX, headers=headers, json=payload)
+    assert second.status_code == 201
+    assert second.json()["item"]["id"] != first["id"]

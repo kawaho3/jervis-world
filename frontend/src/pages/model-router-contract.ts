@@ -67,3 +67,11 @@ export function routeRecordPresentation(raw: Record<string, unknown>) {
     },
   };
 }
+
+export function routeSubmission(
+  previous: { body: string; key: string } | null,
+  payload: Record<string, unknown>,
+) {
+  const body = JSON.stringify(payload);
+  return previous?.body === body ? previous : { body, key: crypto.randomUUID() };
+}

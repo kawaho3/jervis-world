@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_ROUTER_DRAFT,
+  routeSubmission,
   routeCreatePayload,
   routeDisplayStatus,
   routeIsLocked,
@@ -76,5 +77,15 @@ describe('router privacy and provider outcomes', () => {
     }
     expect(routeIsLocked('ROUTED')).toBe(false);
     expect(routeDisplayStatus('COMPLETED')).toBe('COMPLETED');
+  });
+});
+
+describe('model-router create retry', () => {
+  it('keeps the request key on retries and rotates it on changed input or new drafts', () => {
+    const payload = routeCreatePayload({ ...DEFAULT_ROUTER_DRAFT, query: 'Review notes' });
+    const attempt = routeSubmission(null, payload);
+    expect(routeSubmission(attempt, { ...payload }).key).toBe(attempt.key);
+    expect(routeSubmission(attempt, { ...payload, local_only: true }).key).not.toBe(attempt.key);
+    expect(routeSubmission(null, payload).key).not.toBe(attempt.key);
   });
 });

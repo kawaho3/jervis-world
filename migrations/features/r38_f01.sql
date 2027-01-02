@@ -30,3 +30,9 @@ CREATE TABLE IF NOT EXISTS jw_f01_dispatches (
     elapsed_ms DOUBLE PRECISION,
     PRIMARY KEY (tenant_id, route_id)
 );
+
+CREATE TABLE IF NOT EXISTS jw_f01_retired_keys (
+    tenant_id TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, key_hash)
+);

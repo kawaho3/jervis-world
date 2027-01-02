@@ -66,6 +66,11 @@ CREATE TABLE IF NOT EXISTS jw_f01_dispatches (
     elapsed_ms DOUBLE PRECISION,
     PRIMARY KEY (tenant_id, route_id)
 );
+CREATE TABLE IF NOT EXISTS jw_f01_retired_keys (
+    tenant_id TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, key_hash)
+);
 
 """
 
@@ -260,6 +265,16 @@ class LearnedRouterRepository:
                     )
                 return dict(existing), False
 
+            if (
+                conn.execute(
+                    "SELECT 1 FROM jw_f01_retired_keys "
+                    "WHERE tenant_id=? AND key_hash=?",
+                    (tenant_id, sha256_hex(idempotency_key)),
+                ).fetchone()
+                is not None
+            ):
+                raise Batch01ConflictError("This key belongs to a deleted dispatch.")
+
             # A worker restart must not reset the circuit. Only actual failed
             # primary dispatches count, never manual edits or local fallbacks.
             degraded = self.is_tenant_degraded(tenant_id) or self._circuit_open(
@@ -391,7 +406,7 @@ class LearnedRouterRepository:
     def delete(self, *, item_id: str, tenant_id: str) -> Optional[bool]:
         with self._db.transaction(f"f01:{tenant_id}") as conn:
             existing = conn.execute(
-                f"SELECT tenant_id,status FROM {ENTITY_F01} WHERE id = ?",
+                f"SELECT tenant_id,status,idempotency_key FROM {ENTITY_F01} WHERE id=?",
                 (item_id,),
             ).fetchone()
             if existing is None:
@@ -400,11 +415,45 @@ class LearnedRouterRepository:
                 return False
             if existing["status"] in {"DISPATCHING", "UNCERTAIN"}:
                 raise Batch01ConflictError("Dispatch has no confirmed outcome")
+            # Retain only a digest of the key if this route reached a provider.
+            # Recording the key and deleting the route must commit together.
+            conn.execute(
+                "INSERT INTO jw_f01_retired_keys (tenant_id,key_hash) "
+                "SELECT ?,? FROM jw_f01_dispatches WHERE tenant_id=? AND route_id=? "
+                "ON CONFLICT (tenant_id,key_hash) DO NOTHING",
+                (
+                    tenant_id,
+                    sha256_hex(str(existing["idempotency_key"])),
+                    tenant_id,
+                    item_id,
+                ),
+            )
             conn.execute(
                 f"DELETE FROM {ENTITY_F01} WHERE id = ? AND tenant_id = ?",
                 (item_id, tenant_id),
             )
             return True
+
+    def unresolved_dispatches(
+        self, tenant_id: str, *, after: str, limit: int
+    ) -> dict[str, Any]:
+        """List in-flight or uncertain requests without replaying provider calls."""
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT d.route_id, r.idempotency_key AS request_key, "
+                "d.outcome AS status, "
+                "r.selected_provider AS provider, r.selected_model AS model, "
+                "d.elapsed_ms, r.updated_at FROM jw_f01_dispatches d "
+                f"JOIN {ENTITY_F01} r ON r.id=d.route_id AND r.tenant_id=d.tenant_id "
+                "WHERE d.tenant_id=? AND d.route_id>? "
+                "AND d.outcome IN ('DISPATCHING','UNCERTAIN') "
+                "ORDER BY d.route_id LIMIT ?",
+                (tenant_id, after, limit + 1),
+            ).fetchall()
+        return {
+            "items": [dict(row) for row in rows[:limit]],
+            "next_cursor": rows[limit - 1]["route_id"] if len(rows) > limit else None,
+        }
 
     def dispatch_transition(
         self,
