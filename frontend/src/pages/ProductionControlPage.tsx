@@ -29,6 +29,19 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  DEFAULT_ROUTER_DRAFT,
+  ROUTE_PRIORITIES,
+  ROUTE_STATUSES,
+  routeCreatePayload,
+  routeDisplayStatus,
+  routeSubmission,
+  routeIsLocked,
+  routeRecordPresentation,
+  routeStatus,
+  routeUpdatePayload,
+  type RouterDraft,
+} from './model-router-contract';
 
 type FeatureCode = 'R38-F01' | 'R38-F02' | 'R38-F03' | 'R38-F04' | 'R38-F05';
 
@@ -84,7 +97,7 @@ const FEATURES: readonly FeatureDefinition[] = [
     code: 'R38-F01',
     label: 'Model Router',
     shortTitle: 'Learned Multi-Provider AI Model Router',
-    description: 'Configure adaptive routing policies, provider weights, latency SLAs, and fallback tiers.',
+    description: 'Submit a query for a routing decision and record its outcome.',
     endpoint: '/api/v2/jervis_world/learned-multi-provider-ai-model-router',
     defaultConfig: {
       strategy: 'weighted_bandit',
@@ -171,7 +184,7 @@ function normalizeStatus(raw: unknown): RecordStatus {
   return 'active';
 }
 
-function parseControlRecord(raw: unknown): ControlRecord | null {
+function parseControlRecord(raw: unknown, feature: FeatureCode): ControlRecord | null {
   if (!isPlainObject(raw)) {
     return null;
   }
@@ -208,6 +221,20 @@ function parseControlRecord(raw: unknown): ControlRecord | null {
         ? raw.metadata
         : {};
 
+  if (feature === 'R38-F01') {
+    const route = routeRecordPresentation(raw);
+    return {
+      id,
+      name: route.query || id,
+      status: routeDisplayStatus(raw.status),
+      description: route.description,
+      version,
+      config: route.config,
+      created_at: routeTimestamp(raw.created_at),
+      updated_at: routeTimestamp(raw.updated_at),
+    };
+  }
+
   const created_at = typeof raw.created_at === 'string' ? raw.created_at : undefined;
   const updated_at = typeof raw.updated_at === 'string' ? raw.updated_at : undefined;
 
@@ -223,7 +250,13 @@ function parseControlRecord(raw: unknown): ControlRecord | null {
   };
 }
 
-function extractRecordList(payload: unknown): ControlRecord[] {
+function routeTimestamp(raw: unknown): string | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const date = new Date(raw * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
+}
+
+function extractRecordList(payload: unknown, feature: FeatureCode): ControlRecord[] {
   let candidateList: unknown[] = [];
   if (Array.isArray(payload)) {
     candidateList = payload;
@@ -241,7 +274,7 @@ function extractRecordList(payload: unknown): ControlRecord[] {
 
   const parsed: ControlRecord[] = [];
   for (const item of candidateList) {
-    const record = parseControlRecord(item);
+    const record = parseControlRecord(item, feature);
     if (record) {
       parsed.push(record);
     }
@@ -358,6 +391,7 @@ export function ProductionControlPage() {
   const [editorMode, setEditorMode] = useState<'closed' | 'create' | 'edit'>('closed');
   const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [routerDraft, setRouterDraft] = useState<RouterDraft>(DEFAULT_ROUTER_DRAFT);
   const [formDraft, setFormDraft] = useState<FormDraft>(() => ({
     name: '',
     status: 'active',
@@ -368,6 +402,10 @@ export function ProductionControlPage() {
 
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const activeRequestRef = useRef(0);
+  const pendingRoute = useRef<ReturnType<typeof routeSubmission> | null>(null);
+  useEffect(() => {
+    pendingRoute.current = null;
+  }, [apiToken]);
 
   const activeFeature = useMemo<FeatureDefinition>(() => {
     return FEATURES.find((feature) => feature.code === activeCode) ?? FEATURES[0];
@@ -481,7 +519,7 @@ export function ProductionControlPage() {
         const payload: unknown = await response.json();
         if (requestId !== activeRequestRef.current) return;
 
-        setRecords(extractRecordList(payload));
+        setRecords(extractRecordList(payload, feature.code));
       } catch (err) {
         if (requestId !== activeRequestRef.current) return;
         setError({
@@ -504,6 +542,7 @@ export function ProductionControlPage() {
   }, [activeFeature, loadRecords]);
 
   const openCreateForm = () => {
+    pendingRoute.current = null;
     setFormError(null);
     setError(null);
     setSuccessMessage(null);
@@ -515,10 +554,12 @@ export function ProductionControlPage() {
       configText: JSON.stringify(activeFeature.defaultConfig, null, 2),
       expectedVersion: 1,
     });
+    setRouterDraft(DEFAULT_ROUTER_DRAFT);
     setEditorMode('create');
   };
 
   const openEditForm = (record: ControlRecord) => {
+    pendingRoute.current = null;
     setFormError(null);
     setError(null);
     setSuccessMessage(null);
@@ -531,10 +572,12 @@ export function ProductionControlPage() {
       configText: JSON.stringify(record.config, null, 2),
       expectedVersion: record.version,
     });
+    setRouterDraft({ ...DEFAULT_ROUTER_DRAFT, query: record.name, status: routeStatus(record.status) });
     setEditorMode('edit');
   };
 
   const closeEditor = () => {
+    pendingRoute.current = null;
     setEditorMode('closed');
     setEditingRecordId(null);
     setFormError(null);
@@ -575,22 +618,31 @@ export function ProductionControlPage() {
     setError(null);
     setSuccessMessage(null);
 
-    const trimmedName = formDraft.name.trim();
-    if (!trimmedName) {
-      setFormError('Name is required.');
-      return;
-    }
-
-    let parsedConfig: Record<string, unknown>;
+    const isRouter = activeCode === 'R38-F01';
+    const trimmedName = isRouter ? routerDraft.query.trim() : formDraft.name.trim();
+    let createPayload: Record<string, unknown>;
+    let updatePayload: Record<string, unknown>;
     try {
-      const parsed: unknown = JSON.parse(formDraft.configText.trim() || '{}');
-      if (!isPlainObject(parsed)) {
-        setFormError('Configuration must be a valid JSON object.');
-        return;
+      if (isRouter) {
+        createPayload = editorMode === 'create' ? routeCreatePayload(routerDraft) : {};
+        updatePayload = routeUpdatePayload(routerDraft, formDraft.expectedVersion);
+      } else {
+        if (!trimmedName) throw new Error('Name is required.');
+        const parsed: unknown = JSON.parse(formDraft.configText.trim() || '{}');
+        if (!isPlainObject(parsed)) throw new Error('Configuration must be a valid JSON object.');
+        createPayload = {
+          name: trimmedName,
+          status: formDraft.status,
+          description: formDraft.description.trim(),
+          config: parsed,
+        };
+        updatePayload = { ...createPayload, expected_version: formDraft.expectedVersion };
       }
-      parsedConfig = parsed;
-    } catch {
-      setFormError('Configuration contains invalid JSON syntax.');
+    } catch (err) {
+      setFormError(
+        err instanceof SyntaxError ? 'Configuration contains invalid JSON syntax.'
+          : err instanceof Error ? err.message : 'Invalid form values.',
+      );
       return;
     }
 
@@ -598,19 +650,18 @@ export function ProductionControlPage() {
 
     try {
       if (editorMode === 'create') {
-        const idempotencyKey = crypto.randomUUID();
+        if (isRouter) {
+          pendingRoute.current = routeSubmission(pendingRoute.current, createPayload);
+        }
+        const idempotencyKey =
+          isRouter && pendingRoute.current ? pendingRoute.current.key : crypto.randomUUID();
         const response = await platformFetch(activeFeature.endpoint, {
           method: 'POST',
           headers: buildAuthHeaders(apiToken, {
             'Content-Type': 'application/json',
             'Idempotency-Key': idempotencyKey,
           }),
-          body: JSON.stringify({
-            name: trimmedName,
-            status: formDraft.status,
-            description: formDraft.description.trim(),
-            config: parsedConfig,
-          }),
+          body: JSON.stringify(createPayload),
         });
 
         if (!response.ok) {
@@ -631,13 +682,7 @@ export function ProductionControlPage() {
             headers: buildAuthHeaders(apiToken, {
               'Content-Type': 'application/json',
             }),
-            body: JSON.stringify({
-              name: trimmedName,
-              status: formDraft.status,
-              description: formDraft.description.trim(),
-              config: parsedConfig,
-              expected_version: formDraft.expectedVersion,
-            }),
+            body: JSON.stringify(updatePayload),
           },
         );
 
@@ -735,6 +780,8 @@ export function ProductionControlPage() {
     switch (status.toLowerCase()) {
       case 'active':
         return 'var(--color-success)';
+      case 'uncertain':
+      case 'dispatching':
       case 'paused':
         return 'var(--color-warning)';
       case 'archived':
@@ -1117,6 +1164,71 @@ export function ProductionControlPage() {
                 </div>
               )}
 
+              {activeCode === 'R38-F01' ? (
+                <div className="grid gap-3 text-xs">
+                  {editorMode === 'create' ? (
+                    <>
+                      <label className="grid gap-1">
+                        Query
+                        <textarea
+                          required maxLength={16384} rows={4}
+                          className="w-full rounded-lg border p-2"
+                          value={routerDraft.query}
+                          onChange={(event) => setRouterDraft({ ...routerDraft, query: event.target.value })}
+                        />
+                      </label>
+                      <label className="grid gap-1">
+                        Priority
+                        <select
+                          className="rounded-lg border p-2"
+                          value={routerDraft.priority}
+                          onChange={(event) => {
+                            const priority = ROUTE_PRIORITIES.find((value) => value === event.target.value);
+                            if (priority) setRouterDraft({ ...routerDraft, priority });
+                          }}
+                        >
+                          {ROUTE_PRIORITIES.map((priority) => <option key={priority}>{priority}</option>)}
+                        </select>
+                      </label>
+                      <label className="grid gap-1">
+                        Maximum latency (ms)
+                        <input
+                          className="rounded-lg border p-2"
+                          type="number" required min={50} max={120000} step={1}
+                          value={routerDraft.maxLatency}
+                          onChange={(event) => setRouterDraft({ ...routerDraft, maxLatency: event.target.value })}
+                        />
+                      </label>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox" checked={routerDraft.allowOfflineFallback}
+                          onChange={(event) => setRouterDraft({ ...routerDraft, allowOfflineFallback: event.target.checked })}
+                        />
+                        Allow offline fallback
+                      </label>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox" checked={routerDraft.localOnly}
+                          onChange={(event) => setRouterDraft({ ...routerDraft, localOnly: event.target.checked })}
+                        />
+                        Use only inference engines on this server
+                      </label>
+                    </>
+                  ) : (
+                    <label className="grid gap-1">
+                      Routing outcome
+                      <select
+                        className="rounded-lg border p-2"
+                        value={routerDraft.status}
+                        onChange={(event) => setRouterDraft({ ...routerDraft, status: routeStatus(event.target.value) })}
+                      >
+                        {ROUTE_STATUSES.map((status) => <option key={status}>{status}</option>)}
+                      </select>
+                    </label>
+                  )}
+                </div>
+              ) : (
+                <>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div className="md:col-span-2 space-y-1">
                   <label
@@ -1225,6 +1337,9 @@ export function ProductionControlPage() {
                   }}
                 />
               </div>
+
+                </>
+              )}
 
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
@@ -1381,7 +1496,13 @@ export function ProductionControlPage() {
                           </td>
                           <td className="py-3 px-4 align-top text-right">
                             <div className="inline-flex items-center justify-end gap-2">
-                              {isConfirming ? (
+                              {activeCode === 'R38-F01' && routeIsLocked(record.status) ? (
+                                <span className="text-xs" role="status">
+                                  {record.status === 'UNCERTAIN'
+                                    ? 'Check the provider receipt before retrying.'
+                                    : 'Waiting for the provider.'}
+                                </span>
+                              ) : isConfirming ? (
                                 <>
                                   <button
                                     type="button"
