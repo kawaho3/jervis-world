@@ -1,0 +1,10 @@
+{
+  "create": {
+    "budget_tokens": 300
+  },
+  "update": {
+    "consume_tokens": 1,
+    "reason": "inference_usage"
+  },
+  "instructions": "Set the token allowance. Updates charge only the additional tokens."
+}
