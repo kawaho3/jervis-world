@@ -79,6 +79,7 @@ class RouteCreateRequest(BaseModel):
     priority: Literal["cost", "balanced", "quality"] = "balanced"
     max_latency_ms: int = Field(default=5000, ge=50, le=120000)
     allow_offline_fallback: bool = True
+    local_only: bool = Field(default=False, strict=True)
 
 
 class RouteUpdateRequest(BaseModel):
@@ -213,6 +214,18 @@ class LearnedRouterRepository:
                 tenant_id
             )
 
+    @staticmethod
+    def _circuit_open(conn: Transaction, tenant: str) -> bool:
+        rows = conn.execute(
+            f"SELECT d.outcome FROM {ENTITY_F01} r "
+            "JOIN jw_f01_dispatches d ON d.tenant_id=r.tenant_id AND d.route_id=r.id "
+            "WHERE r.tenant_id=? AND r.updated_at>=? AND r.degraded_fallback_used=0 "
+            "AND d.outcome IN ('COMPLETED','UNCERTAIN') "
+            "ORDER BY r.updated_at DESC, r.id DESC LIMIT 5",
+            (tenant, time.time() - 30),
+        ).fetchall()
+        return len(rows) == 5 and all(row["outcome"] == "UNCERTAIN" for row in rows)
+
     def create(
         self,
         *,
@@ -223,9 +236,16 @@ class LearnedRouterRepository:
         if not idempotency_key.strip():
             raise Batch01ValidationError("Idempotency-Key header is required.")
         payload_dict = payload.model_dump(mode="json")
+        # Existing keys were hashed before the locality option was introduced.
+        if not payload.local_only:
+            payload_dict.pop("local_only")
         payload_json = canonical_json(payload_dict)
         payload_hash = sha256_hex(payload_json)
-        selector = _BalancedSelector() if payload.priority == "balanced" else None
+        selector = (
+            _BalancedSelector()
+            if payload.priority == "balanced" and not payload.local_only
+            else None
+        )
 
         with self._db.transaction(f"f01:{tenant_id}") as conn:
             existing = conn.execute(
@@ -240,14 +260,18 @@ class LearnedRouterRepository:
                     )
                 return dict(existing), False
 
-            degraded = self.is_tenant_degraded(tenant_id)
+            # A worker restart must not reset the circuit. Only actual failed
+            # primary dispatches count, never manual edits or local fallbacks.
+            degraded = self.is_tenant_degraded(tenant_id) or self._circuit_open(
+                conn, tenant_id
+            )
             if degraded and not payload.allow_offline_fallback:
                 raise Batch01ValidationError(
                     "OWN04_PROVIDER_UNAVAILABLE: offline fallback disabled."
                 )
             provider, model, score = score_and_select_model(
                 payload.query,
-                priority=payload.priority,
+                priority="cost" if payload.local_only else payload.priority,
                 degraded=degraded,
             )
             if not degraded and selector is not None:
@@ -398,7 +422,12 @@ class LearnedRouterRepository:
             if row is None or row["version"] != version:
                 raise Batch01ConflictError("Decision changed")
             if status == "DISPATCHING":
-                if row["status"] != "ROUTED":
+                offline = (
+                    row["status"] == "DEGRADED"
+                    and row["degraded_fallback_used"] == 1
+                    and row["selected_provider"] == "local-ollama"
+                )
+                if row["status"] != "ROUTED" and not offline:
                     raise Batch01ConflictError("Decision is not ready")
                 claim = conn.execute(
                     "INSERT INTO jw_f01_dispatches (tenant_id,route_id,outcome) "
@@ -414,7 +443,9 @@ class LearnedRouterRepository:
                     "UNCERTAIN",
                 }:
                     raise Batch01ConflictError("No active dispatch")
-                if status == "UNCERTAIN":
+                # Only an active dispatcher supplies its measured duration.
+                # Orphan reconciliation must still wait for the entire grace period.
+                if status == "UNCERTAIN" and elapsed is None:
                     payload = RouteCreateRequest.model_validate_json(
                         row["payload_json"]
                     )

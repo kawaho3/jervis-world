@@ -10,6 +10,7 @@ from contextlib import aclosing
 from typing import Any, AsyncIterator
 from uuid import uuid4
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
@@ -96,6 +97,27 @@ def _create_decision(
         ) from exc
 
 
+def _local_endpoint(engine: Any, provider: str) -> bool:
+    """Match the configured engine and its actual HTTP origin before claiming."""
+    if (
+        provider not in {"vllm", "ollama"}
+        or getattr(engine, "engine_id", None) != provider
+    ):
+        return False
+    host = getattr(engine, "_host", None)
+    if not isinstance(host, str):
+        return False
+    try:
+        origin = httpx.URL(host)
+    except httpx.InvalidURL:
+        return False
+    return (
+        origin.scheme in {"http", "https"}
+        and origin.host in {"127.0.0.1", "::1", "localhost"}
+        and not origin.userinfo
+    )
+
+
 def _build_subrouter(prefix: str) -> APIRouter:
     sub = APIRouter(prefix=prefix, tags=["batch1-f01-model-router"])
 
@@ -135,6 +157,10 @@ def _build_subrouter(prefix: str) -> APIRouter:
         ):
             raise HTTPException(503, "Selected provider and model are not configured")
         payload = RouteCreateRequest.model_validate_json(row["payload_json"])
+        if (
+            payload.local_only or row["degraded_fallback_used"]
+        ) and not _local_endpoint(engine, provider):
+            raise HTTPException(503, "A local inference endpoint is required")
         args = (principal.tenant_id, item_id)
         try:
             await asyncio.to_thread(
@@ -143,7 +169,9 @@ def _build_subrouter(prefix: str) -> APIRouter:
         except Batch01ConflictError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
         started = time.monotonic()
-        outcome = "DEGRADED"
+        # The provider may have accepted a billable request before a timeout,
+        # disconnect or incomplete reply. Only a complete response is settled.
+        outcome = "UNCERTAIN"
         try:
             content = []
             async with asyncio.timeout(payload.max_latency_ms / 1000):
@@ -158,10 +186,11 @@ def _build_subrouter(prefix: str) -> APIRouter:
                         content.append(part)
             if not any(content):
                 raise HTTPException(502, "Provider returned no text")
+            answer = "".join(content)
             outcome = "COMPLETED"
             return {
                 "route_id": item_id,
-                "content": "".join(content),
+                "content": answer,
                 "model": row["selected_model"],
             }
         except TimeoutError as exc:

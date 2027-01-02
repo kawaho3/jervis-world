@@ -34,6 +34,8 @@ import {
   ROUTE_PRIORITIES,
   ROUTE_STATUSES,
   routeCreatePayload,
+  routeDisplayStatus,
+  routeIsLocked,
   routeRecordPresentation,
   routeStatus,
   routeUpdatePayload,
@@ -223,7 +225,7 @@ function parseControlRecord(raw: unknown, feature: FeatureCode): ControlRecord |
     return {
       id,
       name: route.query || id,
-      status: routeStatus(raw.status),
+      status: routeDisplayStatus(raw.status),
       description: route.description,
       version,
       config: route.config,
@@ -766,6 +768,8 @@ export function ProductionControlPage() {
     switch (status.toLowerCase()) {
       case 'active':
         return 'var(--color-success)';
+      case 'uncertain':
+      case 'dispatching':
       case 'paused':
         return 'var(--color-warning)';
       case 'archived':
@@ -1190,6 +1194,13 @@ export function ProductionControlPage() {
                         />
                         Allow offline fallback
                       </label>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox" checked={routerDraft.localOnly}
+                          onChange={(event) => setRouterDraft({ ...routerDraft, localOnly: event.target.checked })}
+                        />
+                        Use only inference engines on this server
+                      </label>
                     </>
                   ) : (
                     <label className="grid gap-1">
@@ -1473,7 +1484,13 @@ export function ProductionControlPage() {
                           </td>
                           <td className="py-3 px-4 align-top text-right">
                             <div className="inline-flex items-center justify-end gap-2">
-                              {isConfirming ? (
+                              {activeCode === 'R38-F01' && routeIsLocked(record.status) ? (
+                                <span className="text-xs" role="status">
+                                  {record.status === 'UNCERTAIN'
+                                    ? 'Check the provider receipt before retrying.'
+                                    : 'Waiting for the provider.'}
+                                </span>
+                              ) : isConfirming ? (
                                 <>
                                   <button
                                     type="button"

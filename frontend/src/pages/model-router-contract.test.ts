@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_ROUTER_DRAFT,
   routeCreatePayload,
+  routeDisplayStatus,
+  routeIsLocked,
   routeRecordPresentation,
   routeStatus,
   routeUpdatePayload,
@@ -57,5 +59,22 @@ describe('production model-router contract', () => {
         complexity_score: 0.5,
       },
     });
+  });
+});
+
+describe('router privacy and provider outcomes', () => {
+  it('includes the locality restriction only when selected', () => {
+    const draft = { ...DEFAULT_ROUTER_DRAFT, query: 'Private notes' };
+    expect(routeCreatePayload(draft)).not.toHaveProperty('local_only');
+    expect(routeCreatePayload({ ...draft, localOnly: true })).toHaveProperty('local_only', true);
+  });
+
+  it('preserves in-flight and uncertain states without making them editable', () => {
+    for (const state of ['DISPATCHING', 'UNCERTAIN']) {
+      expect(routeDisplayStatus(state)).toBe(state);
+      expect(routeIsLocked(state)).toBe(true);
+    }
+    expect(routeIsLocked('ROUTED')).toBe(false);
+    expect(routeDisplayStatus('COMPLETED')).toBe('COMPLETED');
   });
 });

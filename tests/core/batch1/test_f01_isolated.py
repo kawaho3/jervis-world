@@ -363,3 +363,139 @@ def _independent_clients(env):
         )
     second.include_router(f01_router)
     return env["client"], TestClient(second)
+
+
+def test_timeout_quarantines_the_charge_and_survives_restart(env):
+    import asyncio
+
+    client = env["client"]
+    state = client.app.state
+    headers = _hdr(env["alpha_admin"], "lost-reply")
+    payload = {"query": "hello", "priority": "cost", "max_latency_ms": 50}
+    item = client.post(F01_PREFIX, headers=headers, json=payload).json()["item"]
+    path = f"{F01_PREFIX}/{item['id']}"
+    calls = []
+
+    class InterruptedEngine:
+        async def stream(self, messages, **kwargs):
+            calls.append(kwargs["model"])
+            yield "partial"
+            await asyncio.Event().wait()
+
+    state.engine = InterruptedEngine()
+    state.engine_name = "vllm"
+    state.model = item["selected_model"]
+    assert client.post(path + "/dispatch", headers=headers).status_code == 504
+    state.batch1_f01_repo = router_core.LearnedRouterRepository(state.platform_db_path)
+    replay = client.post(F01_PREFIX, headers=headers, json=payload)
+    assert replay.status_code == 200
+    saved = replay.json()["item"]
+    assert saved["status"] == "UNCERTAIN" and saved["version"] == 3
+    assert saved["audit_checksum"] != item["audit_checksum"]
+    assert client.post(path + "/dispatch", headers=headers).status_code == 409
+    assert client.delete(path, headers=headers).status_code == 409
+    edit = {"status": "ROUTED", "expected_version": 3}
+    assert client.put(path, headers=headers, json=edit).status_code == 409
+    assert client.post(path + "/dispatch/reconcile", headers=headers).status_code == 200
+    assert calls == [state.model]
+
+
+def test_local_only_never_selects_cloud_and_replay_keeps_legacy_keys(env):
+    client = env["client"]
+    request = {"query": "explain this architecture " * 40, "priority": "quality"}
+    headers = _hdr(env["alpha_admin"], "on-device")
+    local = client.post(
+        F01_PREFIX, headers=headers, json={**request, "local_only": True}
+    )
+    assert local.status_code == 201
+    decision = local.json()["item"]
+    assert decision["selected_provider"] == "local-vllm"
+    assert client.post(F01_PREFIX, headers=headers, json=request).status_code == 409
+
+    old = _hdr(env["alpha_admin"], "legacy")
+    cloud = client.post(F01_PREFIX, headers=old, json=request).json()["item"]
+    assert cloud["selected_provider"] == "anthropic"
+    assert "local_only" not in json.loads(cloud["payload_json"])
+    replay = client.post(F01_PREFIX, headers=old, json={**request, "local_only": False})
+    assert replay.status_code == 200 and replay.json()["item"] == cloud
+
+
+def test_failed_dispatches_open_tenant_fallback_across_workers(env):
+    client = env["client"]
+    state = client.app.state
+    alpha, beta = env["alpha_admin"], env["beta_admin"]
+    request = {"query": "hello", "priority": "cost"}
+    calls = []
+
+    class FailingEngine:
+        async def stream(self, messages, **kwargs):
+            calls.append(kwargs["model"])
+            yield "partial"
+            raise ConnectionError("transport closed")
+
+    state.engine = FailingEngine()
+    state.engine_name = "vllm"
+    state.model = "llama-3.1-8b-instruct"
+    for i in range(5):
+        headers = _hdr(alpha, f"incident-{i}")
+        item = client.post(F01_PREFIX, headers=headers, json=request).json()["item"]
+        url = f"{F01_PREFIX}/{item['id']}/dispatch"
+        assert client.post(url, headers=headers).status_code == 502
+    state.batch1_f01_repo = router_core.LearnedRouterRepository(state.platform_db_path)
+    disabled = client.post(
+        F01_PREFIX,
+        headers=_hdr(alpha, "restricted"),
+        json={**request, "allow_offline_fallback": False},
+    )
+    assert disabled.status_code == 400
+    assert "OWN04_PROVIDER_UNAVAILABLE" in disabled.text
+    headers = _hdr(alpha, "fallback")
+    fallback = client.post(F01_PREFIX, headers=headers, json=request).json()["item"]
+    assert fallback["selected_provider"] == "local-ollama"
+    assert fallback["degraded_fallback_used"] == 1
+    other = client.post(F01_PREFIX, headers=_hdr(beta, "fallback"), json=request)
+    assert other.json()["item"]["selected_provider"] == "local-vllm"
+
+    class OfflineEngine:
+        engine_id = "ollama"
+        _host = "http://localhost:11434"
+
+        async def stream(self, messages, **kwargs):
+            calls.append(kwargs["model"])
+            yield "local answer"
+
+    url = f"{F01_PREFIX}/{fallback['id']}/dispatch"
+    assert client.post(url, headers=headers).status_code == 503
+    state.engine = OfflineEngine()
+    state.engine_name = "ollama"
+    state.model = fallback["selected_model"]
+    assert client.post(url, headers=headers).json()["content"] == "local answer"
+    assert client.post(url, headers=headers).status_code == 409
+    assert calls == ["llama-3.1-8b-instruct"] * 5 + ["qwen2.5:7b-instruct"]
+
+
+def test_local_only_checks_the_configured_endpoint_before_claiming(env):
+    client = env["client"]
+    state = client.app.state
+    headers = _hdr(env["alpha_admin"], "private")
+    payload = {"query": "private query", "local_only": True}
+    created = client.post(F01_PREFIX, headers=headers, json=payload).json()["item"]
+    url = f"{F01_PREFIX}/{created['id']}/dispatch"
+    calls = []
+
+    class ConfiguredEngine:
+        engine_id = "vllm"
+        _host = "https://inference.example.org"
+
+        async def stream(self, messages, **kwargs):
+            calls.append(messages[0].content)
+            yield "private response"
+
+    state.engine = ConfiguredEngine()
+    state.model = created["selected_model"]
+    state.engine_name = "vllm"
+    assert client.post(url, headers=headers).status_code == 503
+    assert calls == []
+    state.engine._host = "http://127.0.0.1:8000"
+    assert client.post(url, headers=headers).status_code == 200
+    assert calls == [payload["query"]]

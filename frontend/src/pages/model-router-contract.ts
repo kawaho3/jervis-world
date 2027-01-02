@@ -6,6 +6,7 @@ export interface RouterDraft {
   priority: (typeof ROUTE_PRIORITIES)[number];
   maxLatency: string;
   allowOfflineFallback: boolean;
+  localOnly: boolean;
   status: (typeof ROUTE_STATUSES)[number];
 }
 
@@ -14,11 +15,20 @@ export const DEFAULT_ROUTER_DRAFT: RouterDraft = {
   priority: 'balanced',
   maxLatency: '5000',
   allowOfflineFallback: true,
+  localOnly: false,
   status: 'ROUTED',
 };
 
 export function routeStatus(raw: unknown): RouterDraft['status'] {
   return ROUTE_STATUSES.find((status) => status === raw) ?? 'ROUTED';
+}
+
+export function routeIsLocked(raw: unknown): raw is 'DISPATCHING' | 'UNCERTAIN' {
+  return raw === 'DISPATCHING' || raw === 'UNCERTAIN';
+}
+
+export function routeDisplayStatus(raw: unknown) {
+  return routeIsLocked(raw) ? raw : routeStatus(raw);
 }
 
 export function routeCreatePayload(draft: RouterDraft) {
@@ -35,6 +45,7 @@ export function routeCreatePayload(draft: RouterDraft) {
     priority: draft.priority,
     max_latency_ms,
     allow_offline_fallback: draft.allowOfflineFallback,
+    ...(draft.localOnly ? { local_only: true } : {}),
   };
 }
 
