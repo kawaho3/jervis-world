@@ -16,3 +16,12 @@ describe('native feature requests', () => {
     expect(contractFor('R38-F99')).toBeUndefined();
   });
 });
+
+it('sends an MCP schema on creation and a versioned PUT for quarantine', () => {
+  const scan = contractFor('R38-F02');
+  expect(scan?.create.schema_json).toMatchObject({ type: 'object' });
+  expect(scan?.method).toBe('PUT');
+  expect(JSON.parse(requestBody(JSON.stringify(scan?.update), 7))).toEqual({
+    status: 'QUARANTINED', expected_version: 7,
+  });
+});

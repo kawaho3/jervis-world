@@ -105,7 +105,7 @@ export function FeatureRequestEditor({ code, endpoint, token, contract, record, 
       const data = await response.json();
       if (controller.signal.aborted) return;
       retry.current = null;
-      const item = data.item ?? data.record;
+      const item = data.item ?? data.record ?? data;
       setResult(`Saved ${item?.id ?? code} · ${item?.status ?? 'accepted'}`);
       if (!record) setSource(initial);
       await refresh();
