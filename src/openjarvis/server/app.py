@@ -318,7 +318,6 @@ def create_app(
     # AuthMiddleware never sees WS upgrade requests). Empty = auth disabled.
     app.state.api_key = api_key
 
-    @app.on_event("shutdown")
     async def _shutdown_managed_runtime() -> None:
         # Quiesce every producer before touching the shared MCP pool. Route
         # workers are registered under this lock, so none can slip in after
@@ -458,21 +457,23 @@ def create_app(
     except Exception as _exc:
         logger.debug("Analytics init skipped: %s", _exc)
 
-    @app.on_event("shutdown")
-    async def _shutdown_analytics() -> None:
-        stop_analytics(app)
+    async def shutdown_services() -> None:
+        # Release the other services even when one shutdown step fails.
+        try:
+            await _shutdown_managed_runtime()
+        finally:
+            try:
+                stop_analytics(app)
+            finally:
+                service = app.state.memory_service
+                if service is not None:
+                    try:
+                        service.stop()
+                    except Exception:
+                        logger.exception("Memory service shutdown failed")
 
-    # Stop the background memory service cleanly when the server shuts down.
-    if memory_service is not None:
-
-        @app.on_event("shutdown")
-        async def _shutdown_memory_service() -> None:
-            svc = getattr(app.state, "memory_service", None)
-            if svc is not None:
-                try:
-                    svc.stop()
-                except Exception:
-                    pass
+    # Preserve FastAPI’s default lifespan so plugin shutdown handlers also run.
+    app.router.add_event_handler("shutdown", shutdown_services)
 
     app.include_router(router)
     app.include_router(dashboard_router)
@@ -482,6 +483,10 @@ def create_app(
     app.include_router(upload_router)
     app.include_router(research_router)
     app.include_router(analytics_router)
+
+    from openjarvis.server.platform_routes import install_platform
+
+    install_platform(app)
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup
@@ -504,12 +509,9 @@ def create_app(
 
     # API key authentication middleware
     if api_key:
-        try:
-            from openjarvis.server.auth_middleware import AuthMiddleware
+        from openjarvis.server.auth_middleware import AuthMiddleware
 
-            app.add_middleware(AuthMiddleware, api_key=api_key)
-        except Exception as exc:
-            logger.debug("Auth middleware init skipped: %s", exc)
+        app.add_middleware(AuthMiddleware, api_key=api_key)
 
     # Register CORS last so it is the outermost middleware. In addition to
     # handling preflights, this ensures browser clients can read 401 responses

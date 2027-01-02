@@ -8,6 +8,22 @@ import { GetStartedPage } from './pages/GetStartedPage';
 import { AgentsPage } from './pages/AgentsPage';
 import { DataSourcesPage } from './pages/DataSourcesPage';
 import { LogsPage } from './pages/LogsPage';
+import { ProductionControlPage } from './pages/ProductionControlPage';
+import { Batch02ControlPage } from './pages/Batch02ControlPage';
+import { Batch03ControlPage } from './pages/Batch03ControlPage';
+import { Batch04ControlPage } from './pages/Batch04ControlPage';
+import { Batch05ControlPage } from './pages/Batch05ControlPage';
+import { Batch06ControlPage } from './pages/Batch06ControlPage';
+import { Batch07ControlPage } from './pages/Batch07ControlPage';
+import { Batch08ControlPage } from './pages/Batch08ControlPage';
+import { Batch09ControlPage } from './pages/Batch09ControlPage';
+import { Batch10ControlPage } from './pages/Batch10ControlPage';
+import { Batch11ControlPage } from './pages/Batch11ControlPage';
+import { Batch12ControlPage } from './pages/Batch12ControlPage';
+import { Batch13ControlPage } from './pages/Batch13ControlPage';
+import { Batch14ControlPage } from './pages/Batch14ControlPage';
+import { Batch15ControlPage } from './pages/Batch15ControlPage';
+import { Batch16ControlPage } from './pages/Batch16ControlPage';
 import { CommandPalette } from './components/CommandPalette';
 import { SetupScreen } from './components/SetupScreen';
 import { Toaster } from './components/ui/sonner';
@@ -201,6 +217,22 @@ export default function App() {
           <Route path="data-sources" element={<DataSourcesPage />} />
           <Route path="agents" element={<AgentsPage />} />
           <Route path="logs" element={<LogsPage />} />
+          <Route path="production-control" element={<ProductionControlPage />} />
+          <Route path="batch-02-control" element={<Batch02ControlPage />} />
+          <Route path="batch-03-control" element={<Batch03ControlPage />} />
+          <Route path="batch-04-control" element={<Batch04ControlPage />} />
+          <Route path="batch-05-control" element={<Batch05ControlPage />} />
+          <Route path="batch-06-control" element={<Batch06ControlPage />} />
+          <Route path="batch-07-control" element={<Batch07ControlPage />} />
+          <Route path="batch-08-control" element={<Batch08ControlPage />} />
+          <Route path="batch-09-control" element={<Batch09ControlPage />} />
+          <Route path="batch-10-control" element={<Batch10ControlPage />} />
+          <Route path="batch-11-control" element={<Batch11ControlPage />} />
+          <Route path="batch-12-control" element={<Batch12ControlPage />} />
+          <Route path="batch-13-control" element={<Batch13ControlPage />} />
+          <Route path="batch-14-control" element={<Batch14ControlPage />} />
+          <Route path="batch-15-control" element={<Batch15ControlPage />} />
+          <Route path="batch-16-control" element={<Batch16ControlPage />} />
         </Route>
       </Routes>
       <Toaster position="bottom-right" />
